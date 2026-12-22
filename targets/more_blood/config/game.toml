@@ -1,0 +1,11 @@
+[game]
+name = "Diabolik Lovers: More,Blood"
+title_id = "PCSG00509"
+load_base = "0x81000000"
+screen_width = 960
+screen_height = 544
+
+[vfs]
+app_root = "data/more_blood/app0"
+patch_root = "data/more_blood/patch"
+savedata_root = "data/more_blood/savedata0"

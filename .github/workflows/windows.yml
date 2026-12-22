@@ -1,0 +1,47 @@
+name: Windows host
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-python
+      - name: Export and verify the source package
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          python tools/package_source.py out
+          cd out
+          sha256sum --check *.sha256
+          python -m zipfile -e *.zip .
+      - name: Validate profiles and test the packaged host
+        shell: msys2 {0}
+        env:
+          SDL_AUDIODRIVER: dummy
+          SDL_VIDEODRIVER: dummy
+          DIABOLIK_GPU_GXM: '0'
+        run: |
+          set -euo pipefail
+          cd out/Diabolik-Port-*-source
+          python tools/check_port.py limited_v --through scaffold
+          python tools/check_port.py more_blood --through scaffold
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_REQUIRE_FIND_PACKAGE_SDL2=ON
+          cmake --build build --target vitarecomp_tests -j1
+          ctest --test-dir build --output-on-failure

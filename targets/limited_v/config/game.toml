@@ -1,0 +1,11 @@
+[game]
+name = "Diabolik Lovers: Limited V Edition"
+title_id = "PCSG00272"
+load_base = "0x81000000"
+screen_width = 960
+screen_height = 544
+
+[vfs]
+app_root = "data/limited_v/app0"
+patch_root = "data/limited_v/patch"
+savedata_root = "data/limited_v/savedata0"

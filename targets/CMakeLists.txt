@@ -1,0 +1,7 @@
+if(VITARECOMP_TARGET STREQUAL "limited_v")
+    add_subdirectory(limited_v)
+elseif(VITARECOMP_TARGET STREQUAL "more_blood")
+    add_subdirectory(more_blood)
+elseif(NOT VITARECOMP_TARGET STREQUAL "")
+    message(FATAL_ERROR "Unknown VITARECOMP_TARGET: ${VITARECOMP_TARGET} (expected limited_v or more_blood)")
+endif()
