@@ -166,7 +166,7 @@ struct Mixer {
 
     void notify(vitarecomp::Runtime &rt, const vitarecomp::ArmContext &ctx, unsigned id,
                 const Voice &v, unsigned reason, unsigned previous, unsigned buffer) {
-        if (!v.callback || !rt.has_function(v.callback) || ctx.sp() < 32) return;
+        if (!v.callback || !rt.can_dispatch(v.callback) || ctx.sp() < 32) return;
         const auto args = (ctx.sp() - 32u) & ~7u;
         auto &mem = rt.memory();
         if (!mem.is_mapped(args, 32)) return;

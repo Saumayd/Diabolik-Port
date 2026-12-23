@@ -1,6 +1,10 @@
 # Playing Diabolik Port
 
-Run **Play Diabolik Port.cmd** from the root of a prepared local project. The launcher looks for the existing Limited V executable in `build/targets/limited_v`, the local game installation under `gamefile/app/PCSG00272`, and MSYS2 runtime libraries in `C:\msys64\ucrt64\bin`.
+1. Extract the entire Windows x64 player ZIP to a new folder. Keep the EXE and DLLs together.
+2. Open **Diabolik Port.exe** and select your own decrypted **eboot.bin** for Limited V Edition (PCSG00272). Keep `GAME.cpk`, `SYSTEM.cpk`, `MOVIE.cpk` and `SOUND.cpk` in the `data` folder next to that file.
+3. Allow several minutes for the intro. The player remembers the game folder. Hold Shift when opening the EXE to choose another installation.
+
+Only the tested executable revision is supported. The player checks its SHA-256 and checks archive headers. A missing or unsupported file requires a compatible installation. Do not send game files with bug reports.
 
 ## Start a new game
 
@@ -43,7 +47,7 @@ Clicks act on the highlighted choice. Use the wheel or arrows to change it first
 
 During dialogue, press **Space**, then select **Save**. Use Up or Down to select a slot and Left or Right to move six slots. Press **C** to choose and **C** again to confirm. Press **V** to decline an overwrite. After **Game Saved**, press **C** to return to the list and **V** to resume.
 
-Use **Load** from the title or system menu to restore a slot. Load lists only occupied slots. Before backing up, close the game. Copy the entire `data/limited_v/savedata0` directory, including the `.slots` metadata folder.
+Use **Load** from the title or system menu to restore a slot. Load lists only occupied slots. Before backing up, close the game. Copy the entire `%LOCALAPPDATA%\Diabolik Port\PCSG00272\savedata0` directory, including the `.slots` metadata folder.
 
 ## Troubleshooting
 

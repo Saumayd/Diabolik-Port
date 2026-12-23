@@ -14,6 +14,9 @@ namespace vitahle {
 class SaveDialog {
 public:
     bool active() const { return status != 0; }
+    bool in_state(std::uint32_t expected_mode, std::uint32_t expected_message) const noexcept {
+        return status == 1 && substatus == 1 && mode == expected_mode && message == expected_message;
+    }
     bool begin(vitarecomp::Runtime &rt, std::uint32_t param, bool continuing);
     bool result(vitarecomp::Runtime &rt, std::uint32_t out) const;
     void press(std::uint32_t buttons);

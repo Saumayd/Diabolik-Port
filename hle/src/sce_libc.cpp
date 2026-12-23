@@ -733,7 +733,7 @@ void register_sce_libc_and_libm(vitarecomp::Runtime &runtime) {
         const std::uint64_t total_bytes = static_cast<std::uint64_t>(nmemb) * size;
         auto &mem = rt.memory();
         if (total_bytes > 0xFFFFFFFFull || !mem.is_mapped(base, static_cast<std::size_t>(total_bytes)) ||
-            !rt.has_function(compar)) {
+            !rt.can_dispatch(compar)) {
             return;
         }
 

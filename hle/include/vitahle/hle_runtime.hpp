@@ -13,6 +13,7 @@ struct HleConfig {
     std::filesystem::path app_root;
     std::filesystem::path patch_root;    // Baked-in fan-translation / rePatch override directory
     std::filesystem::path savedata_root;
+    bool headless = false;
 };
 
 // Registers all shared PS Vita HLE modules onto a vitarecomp::Runtime instance.
@@ -36,6 +37,7 @@ class SaveDialog;
 class KeyboardInput {
 public:
     std::shared_ptr<SaveDialog> dialog;
+    bool headless = false;
     void press(int scancode);
     void set_capture(bool enabled) {
         captured = enabled;

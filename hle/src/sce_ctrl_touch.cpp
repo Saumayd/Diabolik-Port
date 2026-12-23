@@ -76,9 +76,13 @@ void register_sce_ctrl_touch(vitarecomp::Runtime &runtime, std::shared_ptr<Keybo
         const auto *window = static_cast<SDL_Window *>(rt.sdl_window());
         if (window && SDL_GetKeyboardFocus() == window) {
             buttons = keyboard->sample(SDL_GetKeyboardState(nullptr));
+        } else if (keyboard->headless) {
+            buttons = keyboard->sample(nullptr);
         } else {
             keyboard->clear();
         }
+#else
+        if (keyboard->headless) buttons = keyboard->sample(nullptr);
 #endif
         if (keyboard->dialog && keyboard->dialog->active()) buttons = 0;
         const auto timestamp = std::chrono::duration_cast<std::chrono::microseconds>(

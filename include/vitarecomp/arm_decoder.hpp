@@ -28,7 +28,7 @@ enum class ArmOpcodeKind {
     // Multiply / Divide
     Mul, Mla, Mls, Umull, Smull, Udiv, Sdiv,
     // Bit / extension / misc
-    Clz, Rev, Rev16, Ubfx, Sbfx, Bfi, Bfc, Uxtb, Uxth, Sxtb, Sxth,
+    Clz, Rev, Rev16, Ubfx, Sbfx, Bfi, Bfc, Uxtb, Uxth, Sxtb, Sxth, Ssat, Usat,
     // Branches & IT
     B, Bl, Bx, BlxReg, BlxImm, Cbz, Cbnz, Tbb, Tbh, It,
     // Single-register Load / Store

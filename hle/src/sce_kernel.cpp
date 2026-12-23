@@ -70,7 +70,7 @@ public:
         if (found == threads_.end() || found->second.removed) return kUnknownThread;
         auto &thread = found->second;
         if (thread.starting || (thread.host.joinable() && !thread.finished)) return kThreadNotDormant;
-        if (active_lock_ == nullptr || !rt.has_function(thread.entry) ||
+        if (active_lock_ == nullptr || !rt.can_dispatch(thread.entry) ||
             static_cast<std::uint64_t>(arg_size) + 32u > thread.stack_size ||
             (arg_size != 0u && (arg_address == 0u || !rt.memory().is_mapped(arg_address, arg_size)))) {
             return kInvalidArgument;
@@ -245,6 +245,76 @@ public:
         return kSceOk;
     }
 
+    std::uint32_t create_lw_mutex(std::uint32_t work, std::uint32_t attr, std::int32_t init_count) {
+        if (work == 0u) return kInvalidArgument;
+        const std::uint32_t count = init_count > 0 ? static_cast<std::uint32_t>(init_count) : 0u;
+        lw_mutexes_[work] = LwMutex{count > 0u ? current_guest_thread : 0u, count, (attr & 2u) != 0u};
+        return kSceOk;
+    }
+
+    std::uint32_t delete_lw_mutex(std::uint32_t work) {
+        if (work == 0u) return kInvalidArgument;
+        lw_mutexes_.erase(work);
+        changed_.notify_all();
+        return kSceOk;
+    }
+
+    std::uint32_t lock_lw_mutex(vitarecomp::Runtime &rt, std::uint32_t work, std::uint32_t count,
+                                std::uint32_t timeout_ptr, bool try_only) {
+        if (work == 0u || count == 0u) return kInvalidArgument;
+        auto &mtx = lw_mutexes_[work];
+        if (mtx.owner == current_guest_thread) {
+            if (!mtx.recursive) return 0x80028186u; // SCE_KERNEL_ERROR_LW_MUTEX_RECURSIVE
+            mtx.count += count;
+            return kSceOk;
+        }
+        if (mtx.owner != 0u) {
+            if (try_only) return 0x80028185u; // SCE_KERNEL_ERROR_LW_MUTEX_FAILED_TO_LOCK
+            if (!active_lock_) return kInvalidArgument;
+            if (active_thread_) active_thread_->ready = true;
+            changed_.notify_all();
+            const auto ready = [&] {
+                if (stopping_) return true;
+                const auto it = lw_mutexes_.find(work);
+                return it == lw_mutexes_.end() || it->second.owner == 0u;
+            };
+            if (timeout_ptr != 0u && rt.memory().is_mapped(timeout_ptr, 4u)) {
+                const auto duration = std::chrono::microseconds(rt.memory().read32(timeout_ptr));
+                const auto deadline = std::chrono::steady_clock::now() + duration;
+                const bool signaled = changed_.wait_until(*active_lock_, deadline, ready);
+                const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
+                    deadline - std::chrono::steady_clock::now()).count();
+                rt.memory().write32(timeout_ptr, left > 0 ? static_cast<std::uint32_t>(left) : 0u);
+                if (!signaled) return 0x80028005u;
+            } else {
+                changed_.wait(*active_lock_, ready);
+            }
+            if (stopping_) {
+                if (active_thread_ != nullptr) throw GuestThreadExit{false, 0};
+                return kSceOk;
+            }
+        }
+        auto &acquired = lw_mutexes_[work];
+        acquired.owner = current_guest_thread;
+        acquired.count = count;
+        return kSceOk;
+    }
+
+    std::uint32_t unlock_lw_mutex(std::uint32_t work, std::uint32_t count) {
+        if (work == 0u) return kInvalidArgument;
+        const auto it = lw_mutexes_.find(work);
+        if (it == lw_mutexes_.end()) return kSceOk;
+        if (it->second.owner != current_guest_thread) return 0x80028187u;
+        if (count >= it->second.count) {
+            it->second.count = 0u;
+            it->second.owner = 0u;
+            changed_.notify_all();
+        } else {
+            it->second.count -= count;
+        }
+        return kSceOk;
+    }
+
     std::uint32_t create_timer() {
         const auto uid = next_uid_++;
         timers_.emplace(uid, Timer{});
@@ -306,6 +376,12 @@ private:
         std::chrono::microseconds elapsed{0};
     };
 
+    struct LwMutex {
+        std::uint32_t owner = 0u;
+        std::uint32_t count = 0u;
+        bool recursive = true;
+    };
+
     void execute(vitarecomp::Runtime &rt, Thread &thread, const std::vector<std::uint8_t> &args) {
         std::int32_t stack_uid = 0;
         std::int32_t tls_uid = 0;
@@ -357,6 +433,7 @@ private:
     std::unordered_map<std::uint32_t, Thread> threads_;
     std::unordered_map<std::uint32_t, std::uint32_t> events_;
     std::unordered_map<std::uint32_t, Timer> timers_;
+    std::unordered_map<std::uint32_t, LwMutex> lw_mutexes_;
     std::uint32_t next_uid_ = 2u;
     bool stopping_ = false;
 };
@@ -431,12 +508,26 @@ std::shared_ptr<GuestThreads> register_sce_kernel(vitarecomp::Runtime &runtime) 
     runtime.register_hle("SceLibKernel", 0xB8EF5818u, get_memblock_base_fn);
     runtime.register_hle("SceSysmem", 0xB8EF5818u, get_memblock_base_fn);
 
-    // LwMutex & EventFlag & Threadmgr stubs for single-thread boot milestone
-    runtime.register_hle("SceLibKernel", 0xDA6EC8EFu, [](vitarecomp::Runtime &, vitarecomp::ArmContext &ctx) { ctx.gpr[0] = kSceOk; }); // sceKernelCreateLwMutex
-    runtime.register_hle("SceLibKernel", 0x244E76D2u, [](vitarecomp::Runtime &, vitarecomp::ArmContext &ctx) { ctx.gpr[0] = kSceOk; }); // sceKernelDeleteLwMutex
-    runtime.register_hle("SceLibKernel", 0x46E7BE7Bu, [](vitarecomp::Runtime &, vitarecomp::ArmContext &ctx) { ctx.gpr[0] = kSceOk; }); // sceKernelLockLwMutex
-    runtime.register_hle("SceLibKernel", 0x3148C6B6u, [](vitarecomp::Runtime &, vitarecomp::ArmContext &ctx) { ctx.gpr[0] = kSceOk; }); // sceKernelLockLwMutexCB
-    runtime.register_hle("SceLibKernel", 0x120AFC8Cu, [](vitarecomp::Runtime &, vitarecomp::ArmContext &ctx) { ctx.gpr[0] = kSceOk; }); // sceKernelUnlockLwMutex2
+    // Cooperative LwMutex implementation so yields don't race guest mutexes (e.g. heap)
+    runtime.register_hle("SceLibKernel", 0xDA6EC8EFu, [threads](auto &, auto &ctx) {
+        ctx.gpr[0] = threads->create_lw_mutex(ctx.gpr[0], ctx.gpr[2], static_cast<std::int32_t>(ctx.gpr[3]));
+    });
+    runtime.register_hle("SceLibKernel", 0x244E76D2u, [threads](auto &, auto &ctx) {
+        ctx.gpr[0] = threads->delete_lw_mutex(ctx.gpr[0]);
+    });
+    auto lock_lw = [threads](auto &rt, auto &ctx) {
+        ctx.gpr[0] = threads->lock_lw_mutex(rt, ctx.gpr[0], ctx.gpr[1], ctx.gpr[2], false);
+    };
+    runtime.register_hle("SceLibKernel", 0x46E7BE7Bu, lock_lw);
+    runtime.register_hle("SceLibKernel", 0x3148C6B6u, lock_lw);
+    runtime.register_hle("SceLibKernel", 0xA6A2C915u, [threads](auto &rt, auto &ctx) {
+        ctx.gpr[0] = threads->lock_lw_mutex(rt, ctx.gpr[0], ctx.gpr[1], 0u, true);
+    });
+    auto unlock_lw = [threads](auto &, auto &ctx) {
+        ctx.gpr[0] = threads->unlock_lw_mutex(ctx.gpr[0], ctx.gpr[1]);
+    };
+    runtime.register_hle("SceLibKernel", 0x120AFC8Cu, unlock_lw);
+    runtime.register_hle("SceLibKernel", 0x91FA6614u, unlock_lw);
     runtime.register_hle("SceLibKernel", 0x8516D040u, [threads](auto &, auto &ctx) {
         ctx.gpr[0] = threads->create_event(ctx.gpr[2]);
     });

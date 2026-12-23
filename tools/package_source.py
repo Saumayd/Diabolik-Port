@@ -14,8 +14,9 @@ FILES = re.compile(
     r"|LICENSE|(?:README|BUILDING|PLAYING|PORTING_PIPELINE|RELEASE)\.md|Play Diabolik Port\.cmd"
     r"|(?:hle/|targets/)?CMakeLists\.txt|cmake/(?:BuildLock\.cmake|ninja_locked\.py\.in)"
     r"|(?:hle/)?(?:include/(?:vitahle|vitarecomp)|src)/[a-z0-9_]+\.(?:cpp|hpp)"
-    r"|targets/(?:limited_v|more_blood)/(?:CMakeLists\.txt|config/game\.toml|src/main\.cpp)"
-    r"|tools/(?:vita_(?:analyze|recomp)\.cpp|(?:check_port|package_source)\.py)"
+    r"|targets/(?:limited_v|more_blood)/(?:CMakeLists\.txt|config/game\.toml|src/main\.cpp|src/windows_player\.hpp)"
+    r"|tools/(?:vita_(?:analyze|recomp)\.cpp|(?:check_port|package_source|package_windows)\.py)"
+    r"|tools/runtime_notices/(?:sources|mingw-w64-(?:ffmpeg|lame|libtheora|libvorbis|libvpx|opencore-amr|x264|x265|xvidcore)-[0-9A-Za-z.-]+)\.txt"
     r"|tests/[a-z0-9_]+\.(?:cpp|hpp))"
 )
 

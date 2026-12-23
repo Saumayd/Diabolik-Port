@@ -21,7 +21,6 @@ jobs:
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-SDL2
-            mingw-w64-ucrt-x86_64-ffmpeg
             mingw-w64-ucrt-x86_64-python
       - name: Export and verify the source package
         shell: msys2 {0}
@@ -42,6 +41,6 @@ jobs:
           cd out/Diabolik-Port-*-source
           python tools/check_port.py limited_v --through scaffold
           python tools/check_port.py more_blood --through scaffold
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_REQUIRE_FIND_PACKAGE_SDL2=ON
-          cmake --build build --target vitarecomp_tests -j1
+          cmake -S . -B build -G Ninja -DVITARECOMP_TARGET=limited_v -DCMAKE_BUILD_TYPE=Release -DCMAKE_REQUIRE_FIND_PACKAGE_SDL2=ON
+          cmake --build build --target diabolik_limited_v_host vitarecomp_tests -j1
           ctest --test-dir build --output-on-failure

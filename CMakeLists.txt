@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(DiabolikPort VERSION 0.1.0 LANGUAGES C CXX)
+project(DiabolikPort VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,7 @@ set(VITARECOMP_TARGET "" CACHE STRING
 # Core static recompiler & ARMv7 runtime library.
 add_library(vitarecomp_core OBJECT
     src/arm_decoder.cpp
+    src/arm_interpreter.cpp
     src/guest_memory.cpp
     src/neon_exec.cpp
     src/nid_registry.cpp

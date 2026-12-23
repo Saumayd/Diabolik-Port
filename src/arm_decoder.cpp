@@ -245,6 +245,8 @@ const char *opcode_name(ArmOpcodeKind kind) noexcept {
     case ArmOpcodeKind::Uxth: return "uxth";
     case ArmOpcodeKind::Sxtb: return "sxtb";
     case ArmOpcodeKind::Sxth: return "sxth";
+    case ArmOpcodeKind::Ssat: return "ssat";
+    case ArmOpcodeKind::Usat: return "usat";
     case ArmOpcodeKind::B: return "b";
     case ArmOpcodeKind::Bl: return "bl";
     case ArmOpcodeKind::Bx: return "bx";
@@ -497,7 +499,13 @@ DecodedArmInsn decode_arm32(std::uint32_t address, std::uint32_t word) {
             d.imm = expand_arm_imm12(word & 0xFFFu);
         } else {
             d.rm = static_cast<std::uint8_t>(word & 0xFu);
-            set_shift_from_bits(d, (word >> 5u) & 3u, (word >> 7u) & 0x1Fu);
+            if ((word & 0x10u) != 0u) {
+                d.uses_reg_shift = true;
+                d.rs = static_cast<std::uint8_t>((word >> 8u) & 0xFu);
+                d.shift_type = static_cast<ShiftType>((word >> 5u) & 3u);
+            } else {
+                set_shift_from_bits(d, (word >> 5u) & 3u, (word >> 7u) & 0x1Fu);
+            }
         }
         if (d.rd == 15u && d.kind == ArmOpcodeKind::Mov && d.rm == 14u && !d.uses_imm) {
             d.is_return = true;
@@ -556,6 +564,19 @@ DecodedArmInsn decode_arm32(std::uint32_t address, std::uint32_t word) {
                 d.rm = static_cast<std::uint8_t>(word & 0xFu);
                 d.shift_amount = static_cast<std::uint8_t>((word >> 7u) & 0x1Fu);
                 d.imm = ((word >> 16u) & 0x1Fu) + 1u;
+                return d;
+            }
+            if ((word & 0x0FE00030u) == 0x06A00010u || (word & 0x0FE00030u) == 0x06E00010u) {
+                const bool is_unsigned = ((word >> 22u) & 1u) != 0u;
+                const bool asr_shift = ((word >> 6u) & 1u) != 0u;
+                const std::uint32_t shift_imm = (word >> 7u) & 0x1Fu;
+                d.kind = is_unsigned ? ArmOpcodeKind::Usat : ArmOpcodeKind::Ssat;
+                d.rd = static_cast<std::uint8_t>((word >> 12u) & 0xFu);
+                d.rm = static_cast<std::uint8_t>(word & 0xFu);
+                d.shift_type = asr_shift ? ShiftType::Asr : ShiftType::Lsl;
+                d.shift_amount = (asr_shift && shift_imm == 0u) ? 32u : static_cast<std::uint8_t>(shift_imm);
+                const std::uint32_t sat_imm = (word >> 16u) & 0x1Fu;
+                d.imm = is_unsigned ? sat_imm : (sat_imm + 1u);
                 return d;
             }
             return d;
@@ -727,6 +748,20 @@ DecodedArmInsn decode_thumb(std::uint32_t address, std::uint16_t hw1, std::uint1
                 d.imm = (hw2 & 0x1Fu);
                 return d;
             }
+            if ((hw1 & 0x0400u) == 0u && (hw2 & 0x0020u) == 0u &&
+                (op_sub == 0x30u || op_sub == 0x32u || op_sub == 0x38u || op_sub == 0x3Au)) {
+                const bool is_unsigned = (op_sub & 0x08u) != 0u;
+                const bool asr_shift = (op_sub & 0x02u) != 0u;
+                const std::uint32_t shift_imm = (((hw2 >> 12u) & 7u) << 2u) | ((hw2 >> 6u) & 3u);
+                if (!asr_shift || shift_imm != 0u) {
+                    d.kind = is_unsigned ? ArmOpcodeKind::Usat : ArmOpcodeKind::Ssat;
+                    d.rm = d.rn;
+                    d.shift_type = asr_shift ? ShiftType::Asr : ShiftType::Lsl;
+                    d.shift_amount = static_cast<std::uint8_t>(shift_imm);
+                    d.imm = is_unsigned ? (hw2 & 0x1Fu) : ((hw2 & 0x1Fu) + 1u);
+                    return d;
+                }
+            }
         }
 
         // Thumb-2 Data Processing Modified Immediate (op1 == 2, op == 0, bit9 == 0)
@@ -892,8 +927,8 @@ DecodedArmInsn decode_thumb(std::uint32_t address, std::uint16_t hw1, std::uint1
             const bool u_imm12 = ((hw1 >> 7u) & 1u) != 0u;
             d.rn = static_cast<std::uint8_t>(hw1 & 0xFu);
             d.rd = static_cast<std::uint8_t>((hw2 >> 12u) & 0xFu);
-            // PLD/PLI (positive imm12) are cache hints, not byte loads into PC.
-            if (load && size == 0u && u_imm12 && d.rd == 15u) {
+            // PLD/PLI cache hints are encoded as byte loads into PC.
+            if (load && size == 0u && d.rd == 15u) {
                 d.kind = ArmOpcodeKind::Nop;
                 return d;
             }

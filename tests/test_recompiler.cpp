@@ -5,11 +5,14 @@
 #include "test_gpu_feedback.hpp"
 #include "../hle/src/chapter_fade.hpp"
 #include "../hle/src/chapter_atlas.hpp"
+#include "../hle/src/headless_input.hpp"
 #include "../hle/src/limited_english.hpp"
 #include "../hle/src/monologue.hpp"
 #include "vitarecomp/deferred_writes.hpp"
 #include "vitarecomp/arm_decoder.hpp"
+#include "vitarecomp/arm_interpreter.hpp"
 #include "vitarecomp/common.hpp"
+#include "vitarecomp/guest_execution.hpp"
 #include "vitarecomp/guest_memory.hpp"
 #include "vitarecomp/program_analysis.hpp"
 #include "vitarecomp/runtime.hpp"
@@ -1202,6 +1205,29 @@ void test_arm_and_thumb_decoder() {
     require(vmov64.kind == vitarecomp::ArmOpcodeKind::VmovCore && vmov64.is_double && vmov64.vfp_scalar_lane &&
             !vmov64.vfp_to_arm && vmov64.rd == 2u && vmov64.rm == 2u && vmov64.rt2 == 3u,
         "Thumb-2 VMOV Dm, Rt, Rt2 decode failed");
+
+    // Thumb-2 SSAT Rd, #16, Rn (the 5 Limited V encodings) + ASR shift + USAT + ARM32 SSAT/reg-shift
+    for (const std::uint32_t raw : {0xF301010Fu, 0xF302010Fu, 0xF303010Fu, 0xF302020Fu, 0xF303020Fu}) {
+        const auto ssat = vitarecomp::decode_thumb(0x81000120u, static_cast<std::uint16_t>(raw >> 16u),
+                                                   static_cast<std::uint16_t>(raw & 0xFFFFu));
+        require(ssat.kind == vitarecomp::ArmOpcodeKind::Ssat && ssat.imm == 16u &&
+                ssat.shift_type == vitarecomp::ShiftType::Lsl && ssat.shift_amount == 0u,
+                "Thumb-2 SSAT #16 decode failed");
+    }
+    const auto ssat_asr = vitarecomp::decode_thumb(0x81000124u, 0xF321u, 0x024Fu); // SSAT r2, #16, r1, ASR #1
+    require(ssat_asr.kind == vitarecomp::ArmOpcodeKind::Ssat && ssat_asr.rd == 2u && ssat_asr.rm == 1u &&
+            ssat_asr.imm == 16u && ssat_asr.shift_type == vitarecomp::ShiftType::Asr && ssat_asr.shift_amount == 1u,
+            "Thumb-2 SSAT ASR decode failed");
+    const auto usat_t = vitarecomp::decode_thumb(0x81000128u, 0xF380u, 0x0308u); // USAT r3, #8, r0
+    require(usat_t.kind == vitarecomp::ArmOpcodeKind::Usat && usat_t.rd == 3u && usat_t.rm == 0u &&
+            usat_t.imm == 8u, "Thumb-2 USAT decode failed");
+    const auto ssat_arm = vitarecomp::decode_arm32(0x8100012Cu, 0xE6AF1012u); // SSAT r1, #16, r2
+    require(ssat_arm.kind == vitarecomp::ArmOpcodeKind::Ssat && ssat_arm.rd == 1u && ssat_arm.rm == 2u &&
+            ssat_arm.imm == 16u, "ARM32 SSAT decode failed");
+    const auto add_reg_shift = vitarecomp::decode_arm32(0x81000130u, 0xE0810312u); // ADD r0, r1, r2, LSL r3
+    require(add_reg_shift.kind == vitarecomp::ArmOpcodeKind::Add && add_reg_shift.uses_reg_shift &&
+            add_reg_shift.rn == 1u && add_reg_shift.rm == 2u && add_reg_shift.rs == 3u,
+            "ARM32 register-shifted ADD decode failed");
 }
 
 void test_vita_elf_and_tools() {
@@ -1489,6 +1515,538 @@ void test_neon_matrix_and_misc() {
             "VEXT.8 Q15, Q6, Q6, #8 failed");
 }
 
+std::vector<std::uint8_t> build_synthetic_arm_thumb_elf() {
+    constexpr std::uint32_t kSegOff = 0x100u;
+    constexpr std::uint32_t kBase = 0x81000000u;
+    constexpr std::uint32_t kSegSize = 0x200u;
+    std::vector<std::uint8_t> elf(kSegOff + kSegSize, 0u);
+
+    elf[0] = 0x7Fu; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 1u; elf[5] = 1u; elf[6] = 1u;
+    push_u16(elf, 16u, vitarecomp::kElfTypeSceExec);
+    push_u16(elf, 18u, vitarecomp::kElfMachineArm);
+    push_u32(elf, 20u, 1u);
+    push_u32(elf, 24u, 0x000000A0u); // e_entry -> seg 0 + 0xA0 (SceModuleInfo)
+    push_u32(elf, 28u, 52u);
+    push_u16(elf, 40u, 52u);
+    push_u16(elf, 42u, 32u);
+    push_u16(elf, 44u, 1u);
+
+    push_u32(elf, 52u + 0u, vitarecomp::kPtLoad);
+    push_u32(elf, 52u + 4u, kSegOff);
+    push_u32(elf, 52u + 8u, kBase);
+    push_u32(elf, 52u + 12u, kBase);
+    push_u32(elf, 52u + 16u, kSegSize);
+    push_u32(elf, 52u + 20u, kSegSize);
+    push_u32(elf, 52u + 24u, 7u); // PF_R | PF_W | PF_X
+    push_u32(elf, 52u + 28u, 0x1000u);
+
+    // Thumb module_start @ 0x81000001:
+    //   0x81000000: PUSH {r4, lr}
+    //   0x81000002: MOVS r0, #7
+    //   0x81000004: BL   0x81000040 (thumb_helper)
+    //   0x81000008: MOV  r4, r0
+    //   0x8100000A: MOVW r0, #0x0180 ; "synth_blk"
+    //   0x8100000E: MOVT r0, #0x8100
+    //   0x81000012: MOVW r1, #0xD060 ; MemBlockType::UserRw
+    //   0x81000016: MOVT r1, #0x0C20
+    //   0x8100001A: MOVW r2, #0x1000 ; 4096 bytes
+    //   0x8100001E: MOVS r3, #0
+    //   0x81000020: BL   0x81000080 (SceLibKernel::sceKernelAllocMemBlock stub)
+    //   0x81000024: MOVW r1, #0x0190 ; result buffer
+    //   0x81000028: MOVT r1, #0x8100
+    //   0x8100002C: STR  r0, [r1, #0]
+    //   0x8100002E: STR  r4, [r1, #4]
+    //   0x81000030: MOV  r0, r4
+    //   0x81000032: BL   0x81000090 (hookable Thumb leaf)
+    //   0x81000036: POP  {r4, pc}
+    push_u16(elf, kSegOff + 0x00u, 0xB510u);
+    push_u16(elf, kSegOff + 0x02u, 0x2007u);
+    push_u16(elf, kSegOff + 0x04u, 0xF000u);
+    push_u16(elf, kSegOff + 0x06u, 0xF81Cu);
+    push_u16(elf, kSegOff + 0x08u, 0x4604u);
+    push_u16(elf, kSegOff + 0x0Au, 0xF240u);
+    push_u16(elf, kSegOff + 0x0Cu, 0x1080u);
+    push_u16(elf, kSegOff + 0x0Eu, 0xF2C8u);
+    push_u16(elf, kSegOff + 0x10u, 0x1000u);
+    push_u16(elf, kSegOff + 0x12u, 0xF24Du);
+    push_u16(elf, kSegOff + 0x14u, 0x0160u);
+    push_u16(elf, kSegOff + 0x16u, 0xF6C0u);
+    push_u16(elf, kSegOff + 0x18u, 0x4120u);
+    push_u16(elf, kSegOff + 0x1Au, 0xF241u);
+    push_u16(elf, kSegOff + 0x1Cu, 0x0200u);
+    push_u16(elf, kSegOff + 0x1Eu, 0x2300u);
+    push_u16(elf, kSegOff + 0x20u, 0xF000u);
+    push_u16(elf, kSegOff + 0x22u, 0xF82Eu);
+    push_u16(elf, kSegOff + 0x24u, 0xF240u);
+    push_u16(elf, kSegOff + 0x26u, 0x1190u);
+    push_u16(elf, kSegOff + 0x28u, 0xF2C8u);
+    push_u16(elf, kSegOff + 0x2Au, 0x1100u);
+    push_u16(elf, kSegOff + 0x2Cu, 0x6008u);
+    push_u16(elf, kSegOff + 0x2Eu, 0x604Cu);
+    push_u16(elf, kSegOff + 0x30u, 0x4620u);
+    push_u16(elf, kSegOff + 0x32u, 0xF000u);
+    push_u16(elf, kSegOff + 0x34u, 0xF82Du);
+    push_u16(elf, kSegOff + 0x36u, 0xBD10u);
+
+    // Thumb thumb_helper @ 0x81000040:
+    //   0x81000040: PUSH {r4, lr}
+    //   0x81000042: CMP  r0, #7
+    //   0x81000044: ITE  EQ
+    //   0x81000046: ADDEQ r0, #3
+    //   0x81000048: MOVNE r0, #99 (skipped)
+    //   0x8100004A: BLX  0x81000060 (arm_helper)
+    //   0x8100004E: POP  {r4, pc}
+    push_u16(elf, kSegOff + 0x40u, 0xB510u);
+    push_u16(elf, kSegOff + 0x42u, 0x2807u);
+    push_u16(elf, kSegOff + 0x44u, 0xBF0Cu);
+    push_u16(elf, kSegOff + 0x46u, 0x3003u);
+    push_u16(elf, kSegOff + 0x48u, 0x2063u);
+    push_u16(elf, kSegOff + 0x4Au, 0xF000u);
+    push_u16(elf, kSegOff + 0x4Cu, 0xE80Au);
+    push_u16(elf, kSegOff + 0x4Eu, 0xBD10u);
+
+    // ARM32 arm_helper @ 0x81000060:
+    //   0x81000060: MOV r1, #4
+    //   0x81000064: MUL r2, r0, r1   (10 * 4 = 40)
+    //   0x81000068: ADD r0, r2, #2   (42)
+    //   0x8100006C: BX  lr
+    push_u32(elf, kSegOff + 0x60u, 0xE3A01004u);
+    push_u32(elf, kSegOff + 0x64u, 0xE0020190u);
+    push_u32(elf, kSegOff + 0x68u, 0xE2820002u);
+    push_u32(elf, kSegOff + 0x6Cu, 0xE12FFF1Eu);
+
+    // Import stub @ 0x81000080
+    push_u32(elf, kSegOff + 0x80u, 0xE12FFF1Eu);
+
+    // Hookable Thumb leaf @ 0x81000090: BX lr
+    push_u16(elf, kSegOff + 0x90u, 0x4770u);
+
+    // SceModuleInfo @ 0x810000A0
+    const std::size_t mi = kSegOff + 0xA0u;
+    const char modname[] = "SynthHostProof";
+    std::copy(std::begin(modname), std::end(modname), elf.begin() + mi + 4u);
+    push_u32(elf, mi + 0x2Cu, kBase + 0x100u); // stub_top
+    push_u32(elf, mi + 0x30u, kBase + 0x134u); // stub_end
+    push_u32(elf, mi + 0x44u, kBase + 0x01u);  // module_start (Thumb)
+
+    // SceKernelLibStubTable @ 0x81000100
+    const std::size_t st = kSegOff + 0x100u;
+    elf[st + 0x00u] = 0x34u;
+    push_u16(elf, st + 0x06u, 1u);
+    push_u32(elf, st + 0x10u, 0xCAFEBABEu);
+    push_u32(elf, st + 0x14u, kBase + 0x140u);
+    push_u32(elf, st + 0x1Cu, kBase + 0x150u);
+    push_u32(elf, st + 0x20u, kBase + 0x154u);
+
+    const char libname[] = "SceLibKernel";
+    std::copy(std::begin(libname), std::end(libname), elf.begin() + kSegOff + 0x140u);
+    push_u32(elf, kSegOff + 0x150u, 0xB9D5EBDEu); // sceKernelAllocMemBlock
+    push_u32(elf, kSegOff + 0x154u, kBase + 0x80u);
+
+    const char blkname[] = "synth_blk";
+    std::copy(std::begin(blkname), std::end(blkname), elf.begin() + kSegOff + 0x180u);
+
+    return elf;
+}
+
+void test_host_only_arm_thumb_execution() {
+    const auto elf_bytes = build_synthetic_arm_thumb_elf();
+    const auto elf = vitarecomp::VitaElfImage::from_bytes(elf_bytes, "synthetic_host_proof.elf");
+
+    vitarecomp::Runtime rt;
+    (void)vitahle::register_all_hle_modules(rt, {});
+    elf.load_into(rt.memory());
+    (void)elf.apply_relocations(rt.memory());
+    (void)rt.bind_hle_variables(elf);
+
+    require(rt.function_count() == 0u, "Host-only proof must start with zero registered guest functions");
+
+    vitarecomp::ArmInterpreter interpreter;
+    interpreter.register_import_stubs(elf, rt.memory());
+    require(interpreter.has_import_stub(0x81000080u), "Import stub registration failed");
+
+    const std::int32_t stack_uid = rt.memory().alloc_memblock(
+        "synth_stack", vitarecomp::MemBlockType::UserRw, 64u * 1024u);
+    const auto *stack_blk = rt.memory().find_memblock(stack_uid);
+    require(stack_blk != nullptr, "Failed to allocate synthetic stack");
+
+    vitarecomp::ArmContext ctx;
+    ctx.set_sp(stack_blk->base + stack_blk->size - 16u);
+    const std::uint32_t entry = elf.effective_entry(rt.memory());
+    require(entry == 0x81000001u, "Effective entry did not preserve Thumb bit");
+
+    // 1. Pure host-only execution with zero registered C++ functions.
+    const auto res = interpreter.run(rt, ctx, entry);
+    require(res.returned_to_sentinel && !rt.stopped(), "Host-only synthetic execution did not return cleanly");
+    require(res.steps > 10u && res.steps < 1000u, "Unexpected interpreter step count");
+    require(ctx.gpr[0] == 42u, "Thumb -> IT -> BLX ARM -> BX Thumb return value mismatch");
+    require(rt.last_import() == "SceLibKernel:0xB9D5EBDE", "HLE import dispatch did not record SceLibKernel");
+
+    const auto allocated_uid = static_cast<std::int32_t>(rt.memory().read32(0x81000190u));
+    const auto helper_result = rt.memory().read32(0x81000194u);
+    const auto *allocated_blk = rt.memory().find_memblock(allocated_uid);
+    require(allocated_uid > 0 && allocated_blk != nullptr && allocated_blk->name == "synth_blk",
+            "Interpreted guest call to sceKernelAllocMemBlock did not allocate memblock");
+    require(helper_result == 42u, "Interpreted guest store to memory mismatch");
+
+    // 2. Host-registered function override interoperates with interpreted Thumb code.
+    rt.register_function(0x81000091u, [](vitarecomp::Runtime &, vitarecomp::ArmContext &fn_ctx) {
+        fn_ctx.gpr[0] += 100u;
+        fn_ctx.branch_exchange(fn_ctx.lr());
+    }, "synth_host_hook");
+
+    vitarecomp::ArmContext ctx2;
+    ctx2.set_sp(stack_blk->base + stack_blk->size - 16u);
+    const auto res2 = interpreter.run(rt, ctx2, entry);
+    require(res2.returned_to_sentinel && !rt.stopped() && ctx2.gpr[0] == 142u,
+            "Host-registered function interop inside interpreted guest failed");
+
+    // 3. Unmapped instruction fetch stops cleanly with diagnostic reason.
+    vitarecomp::ArmContext bad_ctx;
+    const auto bad_res = interpreter.run(rt, bad_ctx, 0x90000001u);
+    require(!bad_res.returned_to_sentinel && rt.stopped(), "Unmapped fetch should stop runtime");
+    require(rt.stop_reason().find("Unmapped instruction fetch") != std::string::npos,
+            "Unexpected stop reason for unmapped fetch");
+}
+
+void test_runtime_interpreter_fallback_and_ssat() {
+    // 1. Default Runtime (no fallback) retains AOT missing-function behavior and rejects uncompiled callbacks.
+    {
+        vitarecomp::Runtime aot_rt;
+        require(!aot_rt.can_dispatch(0x81000001u), "Default runtime should not advertise uncompiled code");
+        vitarecomp::ArmContext aot_ctx;
+        aot_ctx.set_pc(0x81000000u);
+        aot_ctx.thumb = true;
+        aot_rt.dispatch_call(0x81000001u, aot_ctx);
+        require(!aot_rt.stopped() && aot_ctx.pc() == 0x81000002u && aot_ctx.gpr[0] == 1u,
+                "Default runtime did not retain AOT missing-fn fallback");
+    }
+
+    // 2. Opt-in Runtime fallback executes uncompiled calls, Thumb-2 SSAT/USAT, callbacks (qsort), and threads.
+    const auto elf_bytes = build_synthetic_arm_thumb_elf();
+    const auto elf = vitarecomp::VitaElfImage::from_bytes(elf_bytes, "synthetic_fallback.elf");
+
+    vitarecomp::Runtime rt;
+    const auto threads = vitahle::register_all_hle_modules(rt, {});
+    elf.load_into(rt.memory());
+    (void)elf.apply_relocations(rt.memory());
+    (void)rt.bind_hle_variables(elf);
+
+    // Map extra code page @ 0x81002000 for SSAT, USAT, wrapper->dispatch_fallback, thread, and qsort compar.
+    rt.memory().map_fixed(0x81002000u, 4096u, "interp_extra", vitarecomp::MemBlockType::UserRw, true, true);
+    auto &mem = rt.memory();
+
+    // Thumb function @ 0x81002001: SSAT r0, #16, r0; BX lr
+    mem.write16(0x81002000u, 0xF300u);
+    mem.write16(0x81002002u, 0x000Fu);
+    mem.write16(0x81002004u, 0x4770u);
+
+    // Thumb function @ 0x81002011: USAT r0, #8, r0, ASR #1; BX lr
+    mem.write16(0x81002010u, 0xF3A0u);
+    mem.write16(0x81002012u, 0x0048u);
+    mem.write16(0x81002014u, 0x4770u);
+
+    // Thumb thread entry @ 0x81002021:
+    //   0x81002020: LDR r1, [r1] (reads arg0 word)
+    //   0x81002022: ADD r1, r1, #5
+    //   0x81002024: LDR r2, =0x81002200
+    //   0x81002026: STR r1, [r2]
+    //   0x81002028: MOV r0, r1
+    //   0x8100202A: BX  lr
+    //   0x8100202C: .word 0x81002200
+    mem.write16(0x81002020u, 0x6809u); // ldr r1, [r1]
+    mem.write16(0x81002022u, 0x3105u); // adds r1, #5
+    mem.write16(0x81002024u, 0x4A01u); // ldr r2, [pc, #4] -> 0x8100202C
+    mem.write16(0x81002026u, 0x6011u); // str r1, [r2]
+    mem.write16(0x81002028u, 0x4608u); // mov r0, r1
+    mem.write16(0x8100202Au, 0x4770u); // bx lr
+    mem.write32(0x8100202Cu, 0x81002200u);
+
+    // Thumb qsort comparator @ 0x81002041: return *a - *b
+    mem.write16(0x81002040u, 0x6800u); // ldr r0, [r0]
+    mem.write16(0x81002042u, 0x6809u); // ldr r1, [r1]
+    mem.write16(0x81002044u, 0x1A40u); // subs r0, r0, r1
+    mem.write16(0x81002046u, 0x4770u); // bx lr
+
+    // Thumb-2 TBB [pc, r0] at a 2-mod-4 address (0x81002052) so Align(PC,4) != PC+4!
+    //   0x81002052: TBB [pc, r0] (0xE8DF 0xF000) -> table starts at 0x81002056
+    //   0x81002056: .byte 2, 4 -> case 0 -> 0x8100205A, case 1 -> 0x8100205E
+    //   0x81002058: NOP (padding)
+    // Thumb mid-function redirect & fallback-through hook @ 0x81002052:
+    //   0x81002052: TBB [pc, r0] -> 0x02, 0x04
+    //   0x81002058: NOP
+    //   0x8100205A: MOVS r0, #11; BX lr
+    //   0x8100205E: MOVS r0, #22; BX lr
+    mem.write16(0x81002052u, 0xE8DFu);
+    mem.write16(0x81002054u, 0xF000u);
+    mem.write16(0x81002056u, 0x0402u);
+    mem.write16(0x81002058u, 0xBF00u);
+    mem.write16(0x8100205Au, 0x200Bu);
+    mem.write16(0x8100205Cu, 0x4770u);
+    mem.write16(0x8100205Eu, 0x2016u);
+    mem.write16(0x81002060u, 0x4770u);
+    //   0x81002070: PUSH {r4, lr}; MOV r4, r0; CMP r4, #1; BNE 0x8100207E
+    //   0x81002078: MOVS r0, #77; POP {r4, pc}   (hooked at 0x81002079)
+    //   0x8100207E: MOVS r0, #99; POP {r4, pc}
+    mem.write16(0x81002070u, 0xB510u);
+    mem.write16(0x81002072u, 0x4604u);
+    mem.write16(0x81002074u, 0x2C01u);
+    mem.write16(0x81002076u, 0xD102u);
+    mem.write16(0x81002078u, 0x204Du);
+    mem.write16(0x8100207Au, 0xBD10u);
+    mem.write16(0x8100207Cu, 0xBF00u);
+    mem.write16(0x8100207Eu, 0x2063u);
+    mem.write16(0x81002080u, 0xBD10u);
+
+    // Thumb main driver @ 0x81002061:
+    //   Calls 0x81002001 (wrapped by host -> dispatch_fallback), then creates/starts/waits thread @ 0x81002021,
+    //   and returns thread result.
+    vitarecomp::ArmInterpreter interpreter;
+    interpreter.register_import_stubs(elf, mem);
+    rt.set_fallback_interpreter(&interpreter, 0u);
+
+    require(!rt.can_dispatch(0u) && !rt.can_dispatch(0xFFFFFFFEu) && !rt.can_dispatch(0x90000001u),
+            "Invalid addresses must not be dispatchable");
+    require(rt.can_dispatch(0x81002001u) && rt.can_dispatch(0x81000080u),
+            "Fallback runtime should dispatch mapped guest code and import stubs");
+
+    // Host wrapper calling original uncompiled SSAT function via dispatch_fallback.
+    rt.register_function(0x81002001u, [](vitarecomp::Runtime &cb_rt, vitarecomp::ArmContext &cb_ctx) {
+        cb_rt.dispatch_fallback(0x81002001u, cb_ctx);
+        cb_ctx.gpr[0] += 1u;
+    }, "ssat_plus_one_wrapper");
+
+    const std::int32_t stack_uid = mem.alloc_memblock("fb_stack", vitarecomp::MemBlockType::UserRw, 64u * 1024u);
+    const auto *stack_blk = mem.find_memblock(stack_uid);
+
+    auto run_ssat = [&](std::int32_t input) -> std::int32_t {
+        vitarecomp::ArmContext c;
+        c.set_sp(stack_blk->base + stack_blk->size - 16u);
+        c.gpr[0] = static_cast<std::uint32_t>(input);
+        vitarecomp::run_guest_context(rt, 0x81002001u, c, 1000u);
+        require(!rt.stopped(), "SSAT fallback run stopped unexpectedly");
+        return static_cast<std::int32_t>(c.gpr[0]);
+    };
+    require(run_ssat(50000) == 32768, "SSAT positive clamp + wrapper failed");
+    require(run_ssat(-50000) == -32767, "SSAT negative clamp + wrapper failed");
+    require(run_ssat(123) == 124, "SSAT pass-through + wrapper failed");
+
+    {
+        vitarecomp::ArmContext tbb_ctx;
+        tbb_ctx.set_sp(stack_blk->base + stack_blk->size - 16u);
+        tbb_ctx.gpr[0] = 0u;
+        vitarecomp::run_guest_context(rt, 0x81002053u, tbb_ctx, 1000u);
+        require(!rt.stopped() && tbb_ctx.gpr[0] == 11u, "TBB 2-mod-4 case 0 failed");
+        tbb_ctx.gpr[0] = 1u;
+        vitarecomp::run_guest_context(rt, 0x81002053u, tbb_ctx, 1000u);
+        require(!rt.stopped() && tbb_ctx.gpr[0] == 22u, "TBB 2-mod-4 case 1 failed");
+    }
+
+    {
+        mem.write32(0x81002230u, 0u);
+        rt.register_function(0x81002079u, [](vitarecomp::Runtime &h_rt, vitarecomp::ArmContext &h_ctx) {
+            if (h_rt.memory().read32(0x81002230u) != 0u) {
+                h_ctx.branch_exchange(0x8100207Fu);
+                return;
+            }
+            h_rt.dispatch_fallback(0x81002079u, h_ctx);
+        }, "mid_fn_redirect_hook");
+
+        vitarecomp::ArmContext mctx;
+        mctx.set_sp(stack_blk->base + stack_blk->size - 16u);
+        mctx.gpr[0] = 1u;
+        vitarecomp::run_guest_context(rt, 0x81002071u, mctx, 1000u);
+        require(!rt.stopped() && mctx.gpr[0] == 77u, "Mid-function fallback-through failed");
+
+        mem.write32(0x81002230u, 1u);
+        mctx.set_sp(stack_blk->base + stack_blk->size - 16u);
+        mctx.gpr[0] = 1u;
+        vitarecomp::run_guest_context(rt, 0x81002071u, mctx, 1000u);
+        require(!rt.stopped() && mctx.gpr[0] == 99u, "Mid-function redirect failed");
+    }
+
+    {
+        vitarecomp::ArmContext c;
+        c.set_sp(stack_blk->base + stack_blk->size - 16u);
+        c.gpr[0] = 1000u; // 1000 >> 1 = 500 -> USAT #8 = 255
+        vitarecomp::run_guest_context(rt, 0x81002011u, c, 1000u);
+        require(!rt.stopped() && c.gpr[0] == 255u, "USAT ASR positive clamp failed");
+
+        c.gpr[0] = static_cast<std::uint32_t>(-10);
+        vitarecomp::run_guest_context(rt, 0x81002011u, c, 1000u);
+        require(!rt.stopped() && c.gpr[0] == 0u, "USAT negative clamp failed");
+    }
+
+    // Callback via HLE SceLibc::qsort
+    {
+        constexpr std::uint32_t kArr = 0x81002300u;
+        mem.write32(kArr + 0u, 30u);
+        mem.write32(kArr + 4u, 10u);
+        mem.write32(kArr + 8u, 20u);
+        vitarecomp::ArmContext qctx;
+        qctx.set_sp(stack_blk->base + stack_blk->size - 16u);
+        qctx.gpr[0] = kArr;
+        qctx.gpr[1] = 3u;
+        qctx.gpr[2] = 4u;
+        qctx.gpr[3] = 0x81002041u;
+        rt.invoke_import("SceLibc", 0xA7CBE4A6u, qctx); // qsort
+        require(!rt.stopped() && mem.read32(kArr) == 10u && mem.read32(kArr + 4u) == 20u &&
+                mem.read32(kArr + 8u) == 30u, "HLE qsort callback via interpreter fallback failed");
+    }
+
+    // Cooperative guest thread via run_with_guest_threads + SceThreadmgr
+    mem.write32(0x81002210u, 37u); // thread arg
+    mem.write32(0x81002220u, 'T'); // thread name "T"
+    rt.register_function(0x81002101u, [](vitarecomp::Runtime &t_rt, vitarecomp::ArmContext &t_ctx) {
+        // Create and start guest thread @ 0x81002021, then wait for it and exit cleanly.
+        vitarecomp::ArmContext kctx;
+        kctx.set_sp(t_ctx.sp() - 32u);
+        kctx.gpr[0] = 0x81002220u; // name
+        kctx.gpr[1] = 0x81002021u; // entry (uncompiled Thumb!)
+        kctx.gpr[2] = 0x100000A0u; // priority
+        kctx.gpr[3] = 0x4000u;     // stack_size
+        t_rt.memory().write32(kctx.sp(), 0u);
+        t_rt.memory().write32(kctx.sp() + 4u, 0u);
+        t_rt.memory().write32(kctx.sp() + 8u, 0u);
+        t_rt.invoke_import("SceLibKernel", 0xC5C11EE7u, kctx); // sceKernelCreateThread
+        const std::uint32_t thid = kctx.gpr[0];
+        require(static_cast<std::int32_t>(thid) > 0, "sceKernelCreateThread failed in fallback test");
+
+        kctx.gpr[0] = thid;
+        kctx.gpr[1] = 4u;
+        kctx.gpr[2] = 0x81002210u;
+        t_rt.invoke_import("SceLibKernel", 0xF08DE149u, kctx); // sceKernelStartThread
+        require(kctx.gpr[0] == 0u, "sceKernelStartThread failed in fallback test");
+
+        kctx.gpr[0] = thid;
+        kctx.gpr[1] = 0x81002214u;
+        kctx.gpr[2] = 0u;
+        t_rt.invoke_import("SceThreadmgr", 0xDDB395A9u, kctx); // sceKernelWaitThreadEnd
+        require(kctx.gpr[0] == 0u, "sceKernelWaitThreadEnd failed in fallback test");
+
+        t_ctx.gpr[0] = t_rt.memory().read32(0x81002200u);
+        t_ctx.branch_exchange(t_ctx.lr());
+    }, "fallback_thread_driver");
+
+    vitarecomp::ArmContext main_ctx;
+    main_ctx.set_sp(stack_blk->base + stack_blk->size - 16u);
+    vitahle::run_with_guest_threads(*threads, rt, 0x81002101u, main_ctx, 10000u);
+    require(main_ctx.gpr[0] == 42u && mem.read32(0x81002214u) == 42u,
+            "Guest thread execution via interpreter fallback failed");
+}
+
+void test_lw_mutex_and_headless_script() {
+    vitarecomp::Runtime rt;
+    vitahle::HleConfig cfg;
+    cfg.headless = true;
+    auto threads = vitahle::register_all_hle_modules(rt, cfg);
+    auto &mem = rt.memory();
+    const std::int32_t code_uid = mem.alloc_memblock("lwm_code", vitarecomp::MemBlockType::UserRw, 64u * 1024u);
+    const std::int32_t stack_uid = mem.alloc_memblock("lwm_stack", vitarecomp::MemBlockType::UserRw, 64u * 1024u);
+    const auto *code_blk = mem.find_memblock(code_uid);
+    const auto *stack_blk = mem.find_memblock(stack_uid);
+    const std::uint32_t work = code_blk->base + 0x100u;
+    const std::uint32_t trace = code_blk->base + 0x200u;
+    mem.write32(trace, 0u);
+
+    // Driver locks LwMutex on main thread, starts worker thread that tries to lock same LwMutex,
+    // yields via sceKernelDelayThread, writes trace=1 BEFORE unlocking, then unlocks.
+    // Worker must only observe trace==1 after main thread unlocks.
+    rt.register_function(code_blk->base + 0x1001u, [](vitarecomp::Runtime &w_rt, vitarecomp::ArmContext &w_ctx) {
+        const std::uint32_t w = w_rt.memory().read32(w_ctx.gpr[1]);
+        vitarecomp::ArmContext lctx;
+        lctx.gpr[0] = w;
+        lctx.gpr[1] = 1u;
+        w_rt.invoke_import("SceLibKernel", 0xA6A2C915u, lctx); // TryLock -> must fail while held
+        require(lctx.gpr[0] == 0x80028185u, "TryLockLwMutex should fail while another thread holds it");
+        lctx.gpr[0] = w;
+        lctx.gpr[1] = 1u;
+        lctx.gpr[2] = 0u;
+        w_rt.invoke_import("SceLibKernel", 0x46E7BE7Bu, lctx); // LockLwMutex -> blocks until unlocked
+        require(lctx.gpr[0] == 0u, "LockLwMutex failed");
+        const std::uint32_t observed = w_rt.memory().read32(w + 0x100u);
+        w_rt.memory().write32(w + 0x104u, observed);
+        lctx.gpr[0] = w;
+        lctx.gpr[1] = 1u;
+        w_rt.invoke_import("SceLibKernel", 0x120AFC8Cu, lctx); // UnlockLwMutex2
+        w_ctx.gpr[0] = observed;
+        w_ctx.branch_exchange(w_ctx.lr());
+    }, "lw_mutex_worker");
+
+    rt.register_function(code_blk->base + 0x1101u, [](vitarecomp::Runtime &m_rt, vitarecomp::ArmContext &m_ctx) {
+        const std::uint32_t w = m_ctx.gpr[0];
+        vitarecomp::ArmContext kctx;
+        kctx.gpr[0] = w;
+        kctx.gpr[1] = 0u;
+        kctx.gpr[2] = 2u; // recursive
+        kctx.gpr[3] = 0u;
+        m_rt.invoke_import("SceLibKernel", 0xDA6EC8EFu, kctx); // CreateLwMutex
+        require(kctx.gpr[0] == 0u, "CreateLwMutex failed");
+
+        kctx.gpr[0] = w;
+        kctx.gpr[1] = 1u;
+        kctx.gpr[2] = 0u;
+        m_rt.invoke_import("SceLibKernel", 0x46E7BE7Bu, kctx); // Lock
+        require(kctx.gpr[0] == 0u, "Main LockLwMutex failed");
+
+        kctx.set_sp(m_ctx.sp() - 32u);
+        kctx.gpr[0] = w + 0x80u;
+        m_rt.memory().write32(w + 0x80u, 'L');
+        kctx.gpr[1] = w + 0xF01u; // worker entry (work = base + 0x100 -> entry = base + 0x1001)
+        kctx.gpr[2] = 0x100000A0u;
+        kctx.gpr[3] = 0x4000u;
+        m_rt.memory().write32(kctx.sp(), 0u);
+        m_rt.memory().write32(kctx.sp() + 4u, 0u);
+        m_rt.memory().write32(kctx.sp() + 8u, 0u);
+        m_rt.invoke_import("SceLibKernel", 0xC5C11EE7u, kctx);
+        const std::uint32_t thid = kctx.gpr[0];
+        kctx.gpr[0] = thid;
+        kctx.gpr[1] = 4u;
+        m_rt.memory().write32(w + 0x90u, w);
+        kctx.gpr[2] = w + 0x90u;
+        m_rt.invoke_import("SceLibKernel", 0xF08DE149u, kctx);
+
+        // Yield while holding LwMutex; worker must wait until we publish trace=1 and unlock.
+        kctx.gpr[0] = 2000u;
+        m_rt.invoke_import("SceLibKernel", 0x4B675D05u, kctx);
+        m_rt.memory().write32(w + 0x100u, 1u);
+
+        kctx.gpr[0] = w;
+        kctx.gpr[1] = 1u;
+        m_rt.invoke_import("SceLibKernel", 0x120AFC8Cu, kctx); // Unlock
+
+        kctx.gpr[0] = thid;
+        kctx.gpr[1] = 0u;
+        kctx.gpr[2] = 0u;
+        m_rt.invoke_import("SceThreadmgr", 0xDDB395A9u, kctx);
+        m_rt.invoke_import("SceLibKernel", 0x244E76D2u, kctx); // DeleteLwMutex
+        m_ctx.gpr[0] = m_rt.memory().read32(w + 0x104u);
+        m_ctx.branch_exchange(m_ctx.lr());
+    }, "lw_mutex_main");
+
+    vitarecomp::ArmContext mctx;
+    mctx.set_sp(stack_blk->base + stack_blk->size - 16u);
+    mctx.gpr[0] = work;
+    vitahle::run_with_guest_threads(*threads, rt, code_blk->base + 0x1101u, mctx, 1000u);
+    require(mctx.gpr[0] == 1u, "Cooperative LwMutex failed to serialize threads");
+
+    // Verify HeadlessScript parsing & conditional stepping
+    const std::int32_t sc_uid = mem.map_fixed(0x8140E000u, 4096u, "scene_mem", vitarecomp::MemBlockType::UserRw, true, false);
+    (void)sc_uid;
+    mem.write32(vitahle::ChapterFade::scene_address, 0x00000A02u);
+    auto script = vitahle::HeadlessScript::from_env("mode=0A02:1:C,scene=5:0:SNAP=snap.bmp,!dlg:0:EXIT");
+    require(script.has_value() && script->size() == 3u, "HeadlessScript parse failed");
+    vitahle::KeyboardInput kbd;
+    kbd.headless = true;
+    require(!script->tick(rt, kbd, 0u), "Step 0 should wait 1 frame");
+    require(script->tick(rt, kbd, 0u) && kbd.sample(nullptr) == 0x2000u, "Step 0 should press C");
+    bool snapped = false;
+    require(script->tick(rt, kbd, 5u, [&](const std::filesystem::path &p) { snapped = (p == "snap.bmp"); }) && snapped,
+            "Step 1 should trigger SNAP");
+    require(script->tick(rt, kbd, 5u) && rt.stopped(), "Step 2 should stop runtime on EXIT");
+}
+
 } // namespace
 
 int main() {
@@ -1515,6 +2073,9 @@ int main() {
         test_guest_thread_startup();
         test_vfs_fan_translation_override();
         test_neon_matrix_and_misc();
+        test_host_only_arm_thumb_execution();
+        test_runtime_interpreter_fallback_and_ssat();
+        test_lw_mutex_and_headless_script();
         std::cout << "All VitaRecomp tests passed!\n";
         return 0;
     } catch (const std::exception &ex) {

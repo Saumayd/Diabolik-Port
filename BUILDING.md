@@ -4,10 +4,10 @@ The default build compiles the C++20 runtime, Vita service implementations, anal
 
 ## Set up MSYS2
 
-Use a 64-bit **UCRT64** terminal. Install the compiler, build tools, SDL2, FFmpeg and Python 3.11 or newer.
+Use a 64-bit **UCRT64** terminal. Install the compiler, build tools, SDL2 and Python 3.11 or newer. FFmpeg is optional (`-DVITARECOMP_USE_WMF=OFF`); Windows builds default to native Windows Media Foundation for H.264 decoding.
 
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,SDL2,ffmpeg,python}
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,SDL2,python}
 ```
 
 ## Build and test
@@ -17,18 +17,22 @@ Run these commands at the repository root. Use a fresh checkout for this configu
 ```bash
 python tools/check_port.py limited_v --through scaffold
 python tools/check_port.py more_blood --through scaffold
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_REQUIRE_FIND_PACKAGE_SDL2=ON
-cmake --build build --target vitarecomp_tests -j1
+cmake -S . -B build -G Ninja -DVITARECOMP_TARGET=limited_v -DCMAKE_BUILD_TYPE=Release -DCMAKE_REQUIRE_FIND_PACKAGE_SDL2=ON
+cmake --build build --target diabolik_limited_v_host vitarecomp_tests -j1
 SDL_AUDIODRIVER=dummy DIABOLIK_GPU_GXM=0 ctest --test-dir build --output-on-failure
 ```
 
 The test target builds both CLI tools. The analyzer uses a built-in set of import names if an optional local NID table is absent. On a Direct3D 11 machine, repeat CTest with `DIABOLIK_GPU_GXM=1` to request hardware rendering. A passing test alone does not establish hardware use.
 
-## Prepared game builds
+## Windows player
 
-The Limited V runner needs the matching local `targets/limited_v/generated/recomp_manifest.cmake`, registration code and translation units, including game-specific corrections. The standard recompiler alone cannot reproduce every local fix. Keep the original files and any generated output outside Git. The [porting pipeline](PORTING_PIPELINE.md) covers validation and known issues.
+The `diabolik_limited_v_host` target reads the user's executable at runtime. It builds without generated game units. Use `--portable` with the console build to test the file picker. The separate `diabolik_limited_v` target is for private development with precompiled guest units and must stay out of player packages.
 
-With that code already available, configure with `-DVITARECOMP_TARGET=limited_v` and build `diabolik_limited_v` and `vitarecomp_tests` with one job. The [player guide](PLAYING.md) covers the expected file locations and controls. More,Blood is a scaffold.
+## Package the Windows player
+
+Run `python tools/package_windows.py` with Python 3.11 or later after building the host. Pass `--msys` with your MSYS2 root if different from `C:/msys64`. The script checks the unstripped host for interpreter symbols, rejects the compiled guest target, and detects whether the binary uses Windows Media Foundation (default: 4 runtime DLLs, `Diabolik-Port-Host-WMF-Windows-x64.zip`) or FFmpeg (`-DVITARECOMP_USE_WMF=OFF`: 83 runtime DLLs, `Diabolik-Port-Host-Windows-x64.zip`). It packages the existing executable and its runtime libraries without calling the compiler. Test your own local output with `python tools/package_windows.py --verify-only "path/to/PCSG00272" --output "build/release/Diabolik-Port-Host-WMF-Windows-x64.zip"`.
+
+The runtime source index and supplemental notices under `tools/runtime_notices` match the UCRT64 packages used in this release candidate (WMF packages ship the 3-package subset: `SDL2`, `gcc`, `winpthreads`). Package versions change. Review and update those files before packaging a different runtime. Publish the matching host source and keep the corresponding sources for the runtime components available alongside any binary distribution. Review licensing before distribution.
 
 ## Packaging a source preview
 

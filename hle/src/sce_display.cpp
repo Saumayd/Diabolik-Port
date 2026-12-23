@@ -1,6 +1,7 @@
 #include "save_dialog.hpp"
 #include "chapter_fade.hpp"
 #include "gxm_gpu.hpp"
+#include "headless_input.hpp"
 #include "vitahle/hle_runtime.hpp"
 
 #include <algorithm>
@@ -95,12 +96,16 @@ void register_sce_display(vitarecomp::Runtime &runtime, std::shared_ptr<GuestThr
 #endif
         std::uint64_t updates = 0, repeats = 0, presents = 0;
         bool pending = true, need_upload = false, seen_title = false;
+        std::optional<HeadlessScript> headless_script;
         ~Scanout() {
             if (std::getenv("DIABOLIK_GXM_STATS"))
                 std::cerr << "[GXM stats] scanout_uploads=" << updates << " unchanged=" << repeats << " presents=" << presents << '\n';
         }
     };
     auto scanout = std::make_shared<Scanout>();
+    if (keyboard->headless) {
+        scanout->headless_script = HeadlessScript::from_env();
+    }
 #ifdef VITAHLE_HAS_SDL2
     runtime.register_hle("LimitedNameEntry", 0x8107329Au,
         [scanout, keyboard, english](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
@@ -196,6 +201,32 @@ void register_sce_display(vitarecomp::Runtime &runtime, std::shared_ptr<GuestThr
                         ? std::span<const std::uint8_t>(scanout->last) : hints);
                 if (dialog) keyboard->dialog->draw(renderer, dst);
                 scanout->controls.draw(renderer, dst);
+                if (keyboard->headless && scanout->headless_script.has_value()) {
+                    scanout->headless_script->tick(rt, *keyboard, scene, [&](const std::filesystem::path &snap_path) {
+                        std::vector<std::uint8_t> rgba(960u * 544u * 4u);
+                        const bool read_ok = (SDL_RenderReadPixels(renderer, &dst, SDL_PIXELFORMAT_ABGR8888,
+                                                                   rgba.data(), 960 * 4) == 0);
+                        if (!read_ok && base && bytes >= rgba.size()) {
+                            rt.memory().read_bytes(base, rgba);
+                        }
+                        std::uint64_t hash = 14695981039346656037ull;
+                        std::size_t non_black = 0;
+                        for (std::size_t i = 0; i + 3 < rgba.size(); i += 4) {
+                            const std::uint32_t px = static_cast<std::uint32_t>(rgba[i]) |
+                                                     (static_cast<std::uint32_t>(rgba[i + 1]) << 8u) |
+                                                     (static_cast<std::uint32_t>(rgba[i + 2]) << 16u);
+                            if (px != 0u) ++non_black;
+                        }
+                        for (std::uint8_t b : rgba) {
+                            hash ^= static_cast<std::uint64_t>(b);
+                            hash *= 1099511628211ull;
+                        }
+                        (void)HeadlessScript::write_bmp24(snap_path, rgba, 960u, 544u);
+                        std::cerr << "[FB SNAP] path=" << snap_path.string()
+                                  << " non_black=" << non_black << "/" << (960u * 544u)
+                                  << " hash=0x" << std::hex << hash << std::dec << '\n';
+                    });
+                }
                 SDL_RenderPresent(renderer);
                 ++scanout->presents;
                 scanout->pending = dialog; // redraw once after the dialog closes

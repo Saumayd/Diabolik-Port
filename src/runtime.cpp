@@ -1,3 +1,4 @@
+#include "vitarecomp/arm_interpreter.hpp"
 #include "vitarecomp/guest_execution.hpp"
 #include "vitarecomp/runtime.hpp"
 #include "vitarecomp/vita_elf.hpp"
@@ -74,6 +75,30 @@ bool Runtime::has_function(std::uint32_t address) const noexcept {
     return functions_.contains(address) || functions_.contains(address & ~1u);
 }
 
+bool Runtime::can_dispatch(std::uint32_t address) const noexcept {
+    if (has_function(address)) {
+        return true;
+    }
+    if (fallback_interpreter_ == nullptr) {
+        return false;
+    }
+    return fallback_interpreter_->can_execute(memory_, address);
+}
+
+void Runtime::dispatch_fallback(std::uint32_t target_encoded_pc, ArmContext &ctx) {
+    if (fallback_interpreter_ == nullptr) {
+        stop("No fallback interpreter configured for " + hex32(target_encoded_pc));
+        return;
+    }
+    InterpretOptions opts;
+    opts.max_steps = fallback_max_steps_;
+    opts.dispatch_registered_functions = true;
+    opts.use_existing_lr = true;
+    opts.skip_registered_at_entry = true;
+    last_dispatch_pc_ = target_encoded_pc;
+    (void)fallback_interpreter_->run(*this, ctx, target_encoded_pc, opts);
+}
+
 void Runtime::dispatch_call(std::uint32_t target_encoded_pc, ArmContext &ctx) {
     static thread_local unsigned calls = 0;
     if (++calls % 4096 == 0 && guest_timeslice) guest_timeslice();
@@ -89,6 +114,10 @@ void Runtime::dispatch_call(std::uint32_t target_encoded_pc, ArmContext &ctx) {
         it = functions_.find(target_encoded_pc & ~1u);
     }
     if (it == functions_.end()) {
+        if (fallback_interpreter_ != nullptr) {
+            dispatch_fallback(target_encoded_pc, ctx);
+            return;
+        }
         static std::unordered_map<std::uint32_t, bool> logged_missing;
         if (!logged_missing.contains(target_encoded_pc)) {
             logged_missing.emplace(target_encoded_pc, true);

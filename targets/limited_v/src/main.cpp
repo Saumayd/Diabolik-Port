@@ -1,3 +1,4 @@
+#include "vitarecomp/arm_interpreter.hpp"
 #include "vitarecomp/common.hpp"
 #include "vitarecomp/guest_execution.hpp"
 #include "vitahle/hle_runtime.hpp"
@@ -58,9 +59,32 @@ void sub_8116BAFC(vitarecomp::Runtime &runtime, vitarecomp::ArmContext &ctx);
 }
 #endif
 
+namespace {
+
+#if defined(DIABOLIK_HAS_GENERATED_CODE)
+#define DIABOLIK_AOT_FN(sym) &vitarecomp::generated::sym
+#else
+#define DIABOLIK_AOT_FN(sym) nullptr
+#endif
+
+inline void call_guest_original(vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx,
+                                [[maybe_unused]] std::uint32_t encoded_pc,
+                                [[maybe_unused]] vitarecomp::Runtime::RecompiledFunction aot_fn) {
+#if defined(DIABOLIK_HAS_GENERATED_CODE)
+    aot_fn(rt, ctx);
+#else
+    rt.dispatch_fallback(encoded_pc, ctx);
+#endif
+}
+
+} // namespace
+
 #ifdef VITAHLE_HAS_SDL2
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
+#endif
+#ifdef _WIN32
+#include "windows_player.hpp"
 #endif
 
 namespace {
@@ -74,6 +98,12 @@ SDL_Texture *g_framebuffer_texture = nullptr;
 
 struct RunnerOptions {
     std::optional<std::filesystem::path> eboot_path;
+#ifdef _WIN32
+    bool portable = windows_player::packaged();
+    bool check_game = false;
+#else
+    static constexpr bool portable = false;
+#endif
     bool headless = false;
     std::optional<std::uint64_t> exit_ms;
     std::optional<std::filesystem::path> dump_fb_path;
@@ -116,6 +146,11 @@ bool parse_options(int argc, char **argv, RunnerOptions &out) {
         const std::string_view arg(argv[i]);
         if (arg == "--headless") {
             out.headless = true;
+#ifdef _WIN32
+        } else if (arg == "--portable" || arg == "--check-game") {
+            out.portable = true;
+            out.check_game |= arg == "--check-game";
+#endif
         } else if (arg == "--exit-ms") {
             if (i + 1 >= argc) {
                 std::cerr << "Missing value for --exit-ms\n";
@@ -152,7 +187,11 @@ bool parse_options(int argc, char **argv, RunnerOptions &out) {
             std::cerr << "Unknown option: " << arg << "\n";
             return false;
         } else if (!out.eboot_path.has_value()) {
+#ifdef _WIN32
+            out.eboot_path = windows_player::argument(i);
+#else
             out.eboot_path = std::filesystem::path(arg);
+#endif
         } else {
             std::cerr << "Unexpected positional argument: " << arg << "\n";
             return false;
@@ -298,8 +337,14 @@ struct WatchdogGuard {
 } // namespace
 
 int main(int argc, char **argv) {
+    RunnerOptions opts;
+    const auto report = [&](const char *message) {
+#ifdef _WIN32
+        if (opts.portable && !opts.headless && !opts.check_game)
+            MessageBoxA(nullptr, message, "Diabolik Port", MB_OK | MB_ICONERROR);
+#endif
+    };
     try {
-        RunnerOptions opts;
         if (!parse_options(argc, argv, opts)) {
             return 1;
         }
@@ -313,16 +358,37 @@ int main(int argc, char **argv) {
         cfg.patch_root = std::filesystem::current_path() / "data" / "limited_v" / "patch";
         cfg.savedata_root = std::filesystem::current_path() / "data" / "limited_v" / "savedata0";
         if (opts.headless) {
+            cfg.headless = true;
             const char *save_root = std::getenv("DIABOLIK_HEADLESS_SAVE_ROOT");
             if (save_root && *save_root) cfg.savedata_root = save_root;
         }
 
-        const std::filesystem::path eboot_path =
-            opts.eboot_path.value_or(cfg.app_root / "eboot.bin");
+        auto eboot_path = opts.eboot_path.value_or(cfg.app_root / "eboot.bin");
+#ifdef _WIN32
+        if (opts.portable) {
+            std::filesystem::path settings;
+            if (!opts.check_game) {
+                cfg.savedata_root = windows_player::profile(opts.headless);
+                settings = (opts.headless ? cfg.savedata_root : cfg.savedata_root.parent_path()) / "game-path.txt";
+            }
+            cfg.app_root = windows_player::select_game(opts.eboot_path.value_or(std::filesystem::path{}),
+                                                      settings, !opts.headless && !opts.check_game);
+            if (cfg.app_root.empty()) return 0;
+            if (opts.check_game) {
+                std::cout << "Compatible PCSG00272 executable and four CPK headers found.\n";
+                return 0;
+            }
+            eboot_path = cfg.app_root / "eboot.bin";
+            cfg.patch_root.clear();
+            std::filesystem::create_directories(cfg.savedata_root);
+            if (!std::getenv("DIABOLIK_FAST")) _putenv_s("DIABOLIK_FAST", "1");
+            if (!std::getenv("DIABOLIK_GPU_GXM")) _putenv_s("DIABOLIK_GPU_GXM", "1");
+        }
+#endif
 
         vitarecomp::Runtime runtime;
         const std::filesystem::path nids_path = std::filesystem::current_path() / "configs" / "vita_nids.csv";
-        if (std::filesystem::is_regular_file(nids_path)) {
+        if (!opts.portable && std::filesystem::is_regular_file(nids_path)) {
             runtime.nids().load_csv(nids_path);
         }
         const auto threads = vitahle::register_all_hle_modules(runtime, cfg);
@@ -331,6 +397,7 @@ int main(int argc, char **argv) {
         vitarecomp_register_all(runtime);
 #endif
 
+#if defined(DIABOLIK_HAS_GENERATED_CODE)
         // Bring-up stubs for unmapped addresses inside sub_81087944's range.
         // sub_810880B6 returns via bx lr to 0x81087967, which falls mid-function
         // in sub_81087944 (not a registered entry point). Jump directly to
@@ -343,6 +410,7 @@ int main(int argc, char **argv) {
             ctx.gpr[15] = 0x810879E5u; // jump to sub_810879E4
             ctx.set_lr(0xFFFFFFFEu); // guest return sentinel: clean stop
         }, "gap_stub_fast");
+#endif
 
         struct MovieClock {
             std::chrono::steady_clock::time_point start;
@@ -356,7 +424,11 @@ int main(int argc, char **argv) {
         runtime.register_function(0x8115F071u, [](auto &rt, auto &ctx) {
             const auto movie = ctx.gpr[0];
             const auto num = ctx.gpr[1], den = ctx.gpr[2];
-            vitarecomp::generated::sub_8115F070(rt, ctx);
+#if defined(DIABOLIK_HAS_GENERATED_CODE)
+            call_guest_original(rt, ctx, 0x8115F071u, &vitarecomp::generated::sub_8115F070);
+#else
+            call_guest_original(rt, ctx, 0x8115F071u, nullptr);
+#endif
             if (rt.stopped()) return;
             auto &mem = rt.memory();
             const auto wrapper = mem.read32(movie + 4);
@@ -408,7 +480,11 @@ int main(int argc, char **argv) {
                                   << " rate=" << fps_num << '/' << fps_den << '\n';
                 }
             }
-            vitarecomp::generated::sub_81164356(rt, ctx);
+#if defined(DIABOLIK_HAS_GENERATED_CODE)
+            call_guest_original(rt, ctx, 0x81164357u, &vitarecomp::generated::sub_81164356);
+#else
+            call_guest_original(rt, ctx, 0x81164357u, nullptr);
+#endif
         }, "limited_v_movie_clock");
         runtime.register_function(0x811968DDu, [](auto &rt, auto &ctx) {
             auto &mem = rt.memory();
@@ -427,20 +503,36 @@ int main(int argc, char **argv) {
                     call.set_sp(ctx.sp() - 8u);
                     const auto descriptor = call.sp();
                     for (unsigned packet = 0; packet < 64 && !rt.stopped(); ++packet) {
+                        call.set_lr(0xFFFFFFFEu);
                         call.gpr[0] = queue;
                         call.gpr[1] = 1u;
                         call.gpr[2] = UINT32_MAX;
                         call.gpr[3] = descriptor;
-                        vitarecomp::generated::sub_8119502A(rt, call);
+#if defined(DIABOLIK_HAS_GENERATED_CODE)
+                        call_guest_original(rt, call, 0x8119502Bu, &vitarecomp::generated::sub_8119502A);
+#else
+                        call_guest_original(rt, call, 0x8119502Bu, nullptr);
+#endif
                         if (!mem.read32(descriptor + 4u) || rt.stopped()) break;
+                        call.set_lr(0xFFFFFFFEu);
                         call.gpr[0] = queue;
                         call.gpr[1] = 0u;
                         call.gpr[2] = descriptor;
-                        vitarecomp::generated::sub_8119503E(rt, call);
+#if defined(DIABOLIK_HAS_GENERATED_CODE)
+                        call_guest_original(rt, call, 0x8119503Fu, &vitarecomp::generated::sub_8119503E);
+#else
+                        call_guest_original(rt, call, 0x8119503Fu, nullptr);
+#endif
                     }
                 }
             }
-            if (!rt.stopped()) vitarecomp::generated::sub_811968DC(rt, ctx);
+            if (!rt.stopped()) {
+#if defined(DIABOLIK_HAS_GENERATED_CODE)
+                call_guest_original(rt, ctx, 0x811968DDu, &vitarecomp::generated::sub_811968DC);
+#else
+                call_guest_original(rt, ctx, 0x811968DDu, nullptr);
+#endif
+            }
         }, "limited_v_movie_demux");
         runtime.register_function(0x81162F29u, [](auto &rt, auto &ctx) {
             const auto wrapper = ctx.gpr[1];
@@ -456,12 +548,90 @@ int main(int argc, char **argv) {
                     return;
                 }
             }
-            vitarecomp::generated::sub_81162F28(rt, ctx);
+#if defined(DIABOLIK_HAS_GENERATED_CODE)
+            call_guest_original(rt, ctx, 0x81162F29u, &vitarecomp::generated::sub_81162F28);
+#else
+            call_guest_original(rt, ctx, 0x81162F29u, nullptr);
+#endif
         }, "limited_v_movie_audio_end");
+#if !defined(DIABOLIK_HAS_GENERATED_CODE)
+        // Host-only equivalents of the manual PCSG00272 fixes in generated units
+        // (units 0064, 0119, 0037, 0038), without linking or modifying generated code.
+        runtime.register_function(0x810C1739u, [](auto &rt, auto &ctx) {
+            const auto bytes = ctx.gpr[0];
+            rt.dispatch_fallback(0x810C1739u, ctx);
+            if (rt.stopped()) return;
+            if (!ctx.gpr[0] && bytes && bytes <= 64u * 1024u * 1024u) {
+                ctx.gpr[0] = 1024u;
+                ctx.gpr[1] = bytes;
+                rt.invoke_import("SceLibc", 0xA9363E6Bu, ctx);
+            }
+        }, "limited_v_resource_alloc_fallback");
+        runtime.register_function(0x8115FAA3u, [](auto &rt, auto &ctx) {
+            auto &mem = rt.memory();
+            const auto movie = ctx.gpr[5];
+            const auto wrapper = movie && mem.is_mapped(movie + 4u, 4u) ? mem.read32(movie + 4u) : 0u;
+            if (wrapper && mem.is_mapped(wrapper, 3724u) &&
+                mem.read32(wrapper + 4u) == 6u &&
+                mem.read32(wrapper + 1912u) == 0u && mem.read32(wrapper + 3720u) == 0u) {
+                ctx.branch_exchange(0x8115FAABu);
+                return;
+            }
+            rt.dispatch_fallback(0x8115FAA3u, ctx);
+        }, "limited_v_silent_movie_close");
+#if defined(VITAHLE_HAS_SDL2)
+        static thread_local bool refresh_typed_name_only = false;
+        runtime.register_function(0x8107329Bu, [](auto &rt, auto &ctx) {
+            auto edit = ctx;
+            edit.gpr[0] = 0u;
+            rt.invoke_import("LimitedNameEntry", 0x8107329Au, edit);
+            if (rt.stopped()) return;
+            if (edit.gpr[0] == 1u) {
+                refresh_typed_name_only = true;
+                rt.dispatch_fallback(0x81074A19u, edit);
+                refresh_typed_name_only = false;
+                if (rt.stopped()) return;
+            }
+            rt.dispatch_fallback(0x8107329Bu, ctx);
+        }, "limited_v_name_entry_poll");
+        runtime.register_function(0x81074A29u, [](auto &rt, auto &ctx) {
+            if (refresh_typed_name_only) {
+                ctx.gpr[0] = 0u;
+                ctx.branch_exchange(0x81074A95u);
+                return;
+            }
+            rt.dispatch_fallback(0x81074A29u, ctx);
+        }, "limited_v_name_entry_refresh");
+        runtime.register_function(0x81074A87u, [](auto &rt, auto &ctx) {
+            auto &mem = rt.memory();
+            if (ctx.gpr[1] >= 2u && ctx.gpr[1] <= 6u) {
+                const auto base = ctx.gpr[0], count = ctx.gpr[1];
+                bool latin = true;
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto ch = mem.read8(base + i);
+                    latin &= (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+                }
+                if (latin) {
+                    for (unsigned i = count - 1; i > 0; --i) {
+                        const auto ch = mem.read8(base + i - 1);
+                        mem.write8(base + 2 * i - 2, 0x82);
+                        mem.write8(base + 2 * i - 1, static_cast<std::uint8_t>(
+                            ch >= 'a' ? 0x81 + ch - 'a' : 0x60 + ch - 'A'));
+                    }
+                    mem.write8(base + 2 * (count - 1), 0u);
+                    ctx.gpr[0] = 0u;
+                    ctx.branch_exchange(0x81074A95u);
+                    return;
+                }
+            }
+            rt.dispatch_fallback(0x81074A87u, ctx);
+        }, "limited_v_name_entry_delete_ascii");
+#endif
+#endif
         if (std::getenv("DIABOLIK_MOVIE_TRACE") != nullptr) {
             runtime.register_function(0x8115EF67u, [](auto &rt, auto &ctx) {
                 const auto caller = ctx.lr(), movie = ctx.gpr[0];
-                vitarecomp::generated::sub_8115EF66(rt, ctx);
+                call_guest_original(rt, ctx, 0x8115EF67u, DIABOLIK_AOT_FN(sub_8115EF66));
                 if (rt.stopped()) return;
                 auto &mem = rt.memory();
                 const auto mode = mem.read32(movie + 1364u);
@@ -479,7 +649,7 @@ int main(int argc, char **argv) {
                 const auto status = wrapper ? mem.read32(wrapper + 4u) : 0u;
                 const auto callback = mem.read32(movie + 1828u), arg = mem.read32(movie + 1832u);
                 const auto before = mem.read8(movie + 1860u);
-                vitarecomp::generated::sub_8116024A(rt, ctx);
+                call_guest_original(rt, ctx, 0x8116024Bu, DIABOLIK_AOT_FN(sub_8116024A));
                 if (!rt.stopped() && std::getenv("DIABOLIK_MOVIE_TRACE") && (status == 6u || status == 9u)) {
                     static unsigned calls = 0;
                     const auto after = mem.read8(movie + 1860u);
@@ -510,11 +680,11 @@ int main(int argc, char **argv) {
             }, "trace_movie_close");
             runtime.register_function(0x8104FD31u, [](auto &rt, auto &ctx) {
                 std::cerr << "[TITLE INIT] caller=" << vitarecomp::hex32(ctx.lr()) << '\n';
-                vitarecomp::generated::sub_8104FD30(rt, ctx);
+                call_guest_original(rt, ctx, 0x8104FD31u, DIABOLIK_AOT_FN(sub_8104FD30));
             }, "trace_title_init");
             runtime.register_function(0x8105080Du, [](auto &rt, auto &ctx) {
                 auto &mem = rt.memory();
-                vitarecomp::generated::sub_8105080C(rt, ctx);
+                call_guest_original(rt, ctx, 0x8105080Du, DIABOLIK_AOT_FN(sub_8105080C));
                 if (rt.stopped()) return;
                 static unsigned last = 0xFFFFu;
                 const auto mode = mem.read8(0x8140E8FEu);
@@ -527,7 +697,7 @@ int main(int argc, char **argv) {
             }, "trace_title_mode");
             runtime.register_function(0x81033C0Bu, [](auto &rt, auto &ctx) {
                 const auto caller = ctx.lr();
-                vitarecomp::generated::sub_81033C0A(rt, ctx);
+                call_guest_original(rt, ctx, 0x81033C0Bu, DIABOLIK_AOT_FN(sub_81033C0A));
                 if (rt.stopped() || caller != 0x8105082Bu) return;
                 static std::uint32_t last = UINT32_MAX;
                 auto &mem = rt.memory();
@@ -553,7 +723,7 @@ int main(int argc, char **argv) {
                 static unsigned calls = 0;
                 auto &mem = rt.memory();
                 const auto before = mem.read8(0x8140E8FFu);
-                vitarecomp::generated::sub_810500CA(rt, ctx);
+                call_guest_original(rt, ctx, 0x810500CBu, DIABOLIK_AOT_FN(sub_810500CA));
                 if (rt.stopped()) return;
                 const auto after = mem.read8(0x8140E8FFu);
                 if (++calls < 5 || before != after || calls % 600 == 0)
@@ -561,7 +731,7 @@ int main(int argc, char **argv) {
             }, "trace_title_update");
             runtime.register_function(0x811959CFu, [](auto &rt, auto &ctx) {
                 const auto caller = ctx.lr(), queue = ctx.gpr[0];
-                vitarecomp::generated::sub_811959CE(rt, ctx);
+                call_guest_original(rt, ctx, 0x811959CFu, DIABOLIK_AOT_FN(sub_811959CE));
                 if (caller == 0x811967B9u || caller == 0x811967C5u) {
                     static std::unordered_map<std::uint64_t, unsigned> stats;
                     auto &n = stats[(std::uint64_t{queue} << 32u) | ctx.gpr[0]];
@@ -573,7 +743,7 @@ int main(int argc, char **argv) {
             static std::uint32_t video_queue = 0;
             runtime.register_function(0x81195035u, [](auto &rt, auto &ctx) {
                 const auto caller = ctx.lr(), queue = ctx.gpr[0], channel = ctx.gpr[1], in = ctx.gpr[2];
-                vitarecomp::generated::sub_81195034(rt, ctx);
+                call_guest_original(rt, ctx, 0x81195035u, DIABOLIK_AOT_FN(sub_81195034));
                 if (video_queue && queue == video_queue && rt.memory().is_mapped(in, 8)) {
                     static unsigned pushes = 0;
                     if (++pushes <= 24)
@@ -585,7 +755,7 @@ int main(int argc, char **argv) {
             runtime.register_function(0x8119502Bu, [](auto &rt, auto &ctx) {
                 const auto caller = ctx.lr(), out = ctx.gpr[3], queue = ctx.gpr[0];
                 if (caller == 0x8116B2A1u) video_queue = queue;
-                vitarecomp::generated::sub_8119502A(rt, ctx);
+                call_guest_original(rt, ctx, 0x8119502Bu, DIABOLIK_AOT_FN(sub_8119502A));
                 if (caller == 0x811965EDu && rt.memory().is_mapped(out, 8)) {
                     auto &mem = rt.memory();
                     const auto packet = mem.read32(ctx.sp()), slot = mem.read32(out);
@@ -627,7 +797,7 @@ int main(int argc, char **argv) {
                 const auto state = mem.read32(wrapper + 4u);
                 const auto source = mem.read32(wrapper + 3672u);
                 const auto codec = source && mem.is_mapped(source, 4u) ? mem.read32(source) : 0u;
-                vitarecomp::generated::sub_81165946(rt, ctx);
+                call_guest_original(rt, ctx, 0x81165947u, DIABOLIK_AOT_FN(sub_81165946));
                 if (rt.stopped() || !std::getenv("DIABOLIK_MOVIE_TRACE")) return;
                 const auto after = mem.read32(wrapper + 4u);
                 static unsigned transitions = 0;
@@ -640,12 +810,12 @@ int main(int argc, char **argv) {
                     std::cerr << "[CLIP ENTRY] " << ctx.gpr[2] << ' ' << rt.memory().read_c_string(ctx.gpr[3], 96) << '\n';
                 if (ctx.lr() == 0x8106702Du && rt.memory().is_mapped(ctx.gpr[3]))
                     std::cerr << "[SCRIPT] " << rt.memory().read_c_string(ctx.gpr[3], 96) << '\n';
-                vitarecomp::generated::sub_81096A12(rt, ctx);
+                call_guest_original(rt, ctx, 0x81096A13u, DIABOLIK_AOT_FN(sub_81096A12));
             }, "trace_clip_entry");
             runtime.register_function(0x811651EDu, [](auto &rt, auto &ctx) {
                 static unsigned calls = 0;
                 const auto player = ctx.gpr[0], caller = ctx.lr(), command = ctx.gpr[1];
-                vitarecomp::generated::sub_811651EC(rt, ctx);
+                call_guest_original(rt, ctx, 0x811651EDu, DIABOLIK_AOT_FN(sub_811651EC));
                 if (player && rt.memory().is_mapped(player, 8) && rt.memory().read32(player + 4u) == 3u && calls++ < 18) {
                     std::cerr << "[CLIP START] " << vitarecomp::hex32(player)
                               << " caller=" << vitarecomp::hex32(caller)
@@ -663,12 +833,12 @@ int main(int argc, char **argv) {
                         std::cerr << ' ' << vitarecomp::hex32(mem.read32(player + offset));
                     std::cerr << '\n';
                 }
-                vitarecomp::generated::sub_8116548A(rt, ctx);
+                call_guest_original(rt, ctx, 0x8116548Bu, DIABOLIK_AOT_FN(sub_8116548A));
             }, "trace_clip_open");
             runtime.register_function(0x81167091u, [](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
                 static int calls = 0;
                 const std::uint32_t a0 = ctx.gpr[0];
-                vitarecomp::generated::sub_81167090(rt, ctx);
+                call_guest_original(rt, ctx, 0x81167091u, DIABOLIK_AOT_FN(sub_81167090));
                 if (calls < 15) {
                     const auto st = rt.memory().is_mapped(a0 + 4u, 8u) ? rt.memory().read32(a0 + 4u) : 0u;
                     const auto clk = rt.memory().is_mapped(a0 + 3736u, 4u) ? rt.memory().read32(a0 + 3736u) : 0u;
@@ -682,7 +852,7 @@ int main(int argc, char **argv) {
             runtime.register_function(0x811678D5u, [](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
                 static int calls = 0;
                 const std::uint32_t a0 = ctx.gpr[0], a1 = ctx.gpr[1], a2 = ctx.gpr[2];
-                vitarecomp::generated::sub_811678D4(rt, ctx);
+                call_guest_original(rt, ctx, 0x811678D5u, DIABOLIK_AOT_FN(sub_811678D4));
                 if (calls < 20) {
                     std::cerr << "[MV 78D4 #" << calls << "] p=" << vitarecomp::hex32(a0)
                               << " clk=" << a1 << " a2=" << a2 << "\n";
@@ -692,7 +862,7 @@ int main(int argc, char **argv) {
             runtime.register_function(0x811684C1u, [](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
                 static int calls = 0;
                 const std::uint32_t a0 = ctx.gpr[0], a1 = ctx.gpr[1];
-                vitarecomp::generated::sub_811684C0(rt, ctx);
+                call_guest_original(rt, ctx, 0x811684C1u, DIABOLIK_AOT_FN(sub_811684C0));
                 if (calls < 15) {
                     const auto pts = (ctx.gpr[0] != 0u && rt.memory().is_mapped(a1 + 4u, 4u)) ? rt.memory().read32(a1 + 4u) : 0u;
                     std::cerr << "[MV 84C0 #" << calls << "] a0=" << vitarecomp::hex32(a0)
@@ -703,7 +873,7 @@ int main(int argc, char **argv) {
             runtime.register_function(0x8115F189u, [](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
                 static int calls = 0;
                 const std::uint32_t a0 = ctx.gpr[0];
-                vitarecomp::generated::sub_8115F188(rt, ctx);
+                call_guest_original(rt, ctx, 0x8115F189u, DIABOLIK_AOT_FN(sub_8115F188));
                 if (calls < 15) {
                     const auto p = rt.memory().is_mapped(a0 + 4u, 4u) ? rt.memory().read32(a0 + 4u) : 0u;
                     const auto f1912 = (p != 0u && rt.memory().is_mapped(p + 1912u, 4u)) ? rt.memory().read32(p + 1912u) : 0u;
@@ -718,7 +888,7 @@ int main(int argc, char **argv) {
             runtime.register_function(0x8116B4D9u, [](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
                 static int calls = 0;
                 const std::uint32_t obj = ctx.gpr[0], caller = ctx.lr();
-                vitarecomp::generated::sub_8116B4D8(rt, ctx);
+                call_guest_original(rt, ctx, 0x8116B4D9u, DIABOLIK_AOT_FN(sub_8116B4D8));
                 if (calls < 25 || (calls % 60) == 0) {
                     const auto state = rt.memory().is_mapped(obj + 12u, 4u) ? rt.memory().read32(obj + 12u) : 0xDEADu;
                     const auto tot = rt.memory().is_mapped(obj + 72u, 4u) ? rt.memory().read32(obj + 72u) : 0u;
@@ -735,7 +905,7 @@ int main(int argc, char **argv) {
             runtime.register_function(0x8116B86Bu, [](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
                 static int calls = 0;
                 const std::uint32_t obj = ctx.gpr[0];
-                vitarecomp::generated::sub_8116B86A(rt, ctx);
+                call_guest_original(rt, ctx, 0x8116B86Bu, DIABOLIK_AOT_FN(sub_8116B86A));
                 if (calls < 25 || (calls % 60) == 0) {
                     const auto state = rt.memory().is_mapped(obj + 12u, 4u) ? rt.memory().read32(obj + 12u) : 0xDEADu;
                     const auto pres = rt.memory().is_mapped(obj + 80u, 4u) ? rt.memory().read32(obj + 80u) : 0u;
@@ -751,7 +921,7 @@ int main(int argc, char **argv) {
             runtime.register_function(0x8116B78Bu, [](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
                 static int calls = 0;
                 const std::uint32_t r0 = ctx.gpr[0], r1 = ctx.gpr[1], r2 = ctx.gpr[2];
-                vitarecomp::generated::sub_8116B78A(rt, ctx);
+                call_guest_original(rt, ctx, 0x8116B78Bu, DIABOLIK_AOT_FN(sub_8116B78A));
                 if (calls < 15) {
                     std::cerr << "[MV B78A #" << calls << "] r0=" << vitarecomp::hex32(r0)
                               << " r1=" << vitarecomp::hex32(r1) << " r2=" << vitarecomp::hex32(r2)
@@ -763,7 +933,7 @@ int main(int argc, char **argv) {
                 static int calls = 0;
                 const std::uint32_t lr = ctx.lr();
                 const std::uint32_t a0 = ctx.gpr[0], a1 = ctx.gpr[1];
-                vitarecomp::generated::sub_8116B620(rt, ctx);
+                call_guest_original(rt, ctx, 0x8116B621u, DIABOLIK_AOT_FN(sub_8116B620));
                 if (calls < 25) {
                     const auto f168 = rt.memory().is_mapped(a0 + 168u, 4u) ? rt.memory().read32(a0 + 168u) : 0u;
                     const auto f176 = rt.memory().is_mapped(a0 + 176u, 4u) ? rt.memory().read32(a0 + 176u) : 0u;
@@ -781,7 +951,7 @@ int main(int argc, char **argv) {
             runtime.register_function(0x8116B6B3u, [](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
                 static int calls = 0;
                 const std::uint32_t lr = ctx.lr(), a0 = ctx.gpr[0], a1 = ctx.gpr[1], a2 = ctx.gpr[2];
-                vitarecomp::generated::sub_8116B6B2(rt, ctx);
+                call_guest_original(rt, ctx, 0x8116B6B3u, DIABOLIK_AOT_FN(sub_8116B6B2));
                 if (calls < 20) {
                     std::cerr << "[MV B6B2 #" << calls << "] lr=" << vitarecomp::hex32(lr)
                               << " a0=" << vitarecomp::hex32(a0) << " a1=" << vitarecomp::hex32(a1)
@@ -791,7 +961,7 @@ int main(int argc, char **argv) {
             }, "dbg_sub_8116B6B2");
             runtime.register_function(0x8116BAFDu, [](vitarecomp::Runtime &rt, vitarecomp::ArmContext &ctx) {
                 std::cerr << "[MV BAFC] enter arg0=" << vitarecomp::hex32(ctx.gpr[0]) << "\n";
-                vitarecomp::generated::sub_8116BAFC(rt, ctx);
+                call_guest_original(rt, ctx, 0x8116BAFDu, DIABOLIK_AOT_FN(sub_8116BAFC));
                 std::cerr << "[MV BAFC] exit ret=" << vitarecomp::hex32(ctx.gpr[0]) << "\n";
             }, "dbg_sub_8116BAFC");
         }
@@ -804,6 +974,11 @@ int main(int argc, char **argv) {
         elf.load_into(runtime.memory());
         (void)elf.apply_relocations(runtime.memory());
         (void)runtime.bind_hle_variables(elf);
+#if !defined(DIABOLIK_HAS_GENERATED_CODE)
+        vitarecomp::ArmInterpreter interpreter;
+        interpreter.register_import_stubs(elf, runtime.memory());
+        runtime.set_fallback_interpreter(&interpreter, 0u);
+#endif
         // The guest calls this audio import through a function pointer,
         // bypassing the generated direct import calls.
         if (const auto module = elf.find_module_info(runtime.memory())) {
@@ -881,6 +1056,8 @@ int main(int argc, char **argv) {
                 std::cerr << "SDL_CreateWindow failed: " << SDL_GetError() << "\n";
             }
         }
+        if (!opts.headless && (!g_window || !g_renderer || !g_framebuffer_texture))
+            throw std::runtime_error("Could not start the display. Check your graphics driver.");
 #endif
 
         vitarecomp::ArmContext ctx;
@@ -932,6 +1109,7 @@ int main(int argc, char **argv) {
                       << " last_import=" << runtime.last_import()
                       << " lr=" << vitarecomp::hex32(ctx.lr())
                       << " sp=" << vitarecomp::hex32(ctx.sp()) << "\n";
+            report(ex.what());
             exit_code = 1;
         }
 
@@ -948,6 +1126,7 @@ int main(int argc, char **argv) {
         return exit_code;
     } catch (const std::exception &ex) {
         std::cerr << "Fatal: " << ex.what() << "\n";
+        report(ex.what());
         return 1;
     }
 }

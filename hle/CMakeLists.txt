@@ -51,18 +51,31 @@ if(VITARECOMP_BUILD_SDL2)
     endif()
 endif()
 
-get_filename_component(VITARECOMP_COMPILER_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
-find_path(VITARECOMP_AVCODEC_INCLUDE_DIR libavcodec/avcodec.h
-    HINTS "${VITARECOMP_COMPILER_BIN}/../include")
-find_library(VITARECOMP_AVCODEC_LIBRARY avcodec HINTS "${VITARECOMP_COMPILER_BIN}/../lib")
-find_library(VITARECOMP_AVUTIL_LIBRARY avutil HINTS "${VITARECOMP_COMPILER_BIN}/../lib")
-find_library(VITARECOMP_SWSCALE_LIBRARY swscale HINTS "${VITARECOMP_COMPILER_BIN}/../lib")
-if(VITARECOMP_AVCODEC_INCLUDE_DIR AND VITARECOMP_AVCODEC_LIBRARY
-   AND VITARECOMP_AVUTIL_LIBRARY AND VITARECOMP_SWSCALE_LIBRARY)
-    target_include_directories(vita_hle SYSTEM PRIVATE ${VITARECOMP_AVCODEC_INCLUDE_DIR})
-    target_link_libraries(vita_hle PRIVATE ${VITARECOMP_AVCODEC_LIBRARY}
-        ${VITARECOMP_AVUTIL_LIBRARY} ${VITARECOMP_SWSCALE_LIBRARY})
-    set_property(TARGET vita_hle PROPERTY VITAHLE_HAS_FFMPEG TRUE)
+if(WIN32)
+    option(VITARECOMP_USE_WMF "Use native Windows Media Foundation H.264 decoder instead of FFmpeg" ON)
+else()
+    option(VITARECOMP_USE_WMF "Use native Windows Media Foundation H.264 decoder instead of FFmpeg" OFF)
+endif()
+
+if(WIN32 AND VITARECOMP_USE_WMF)
+    target_link_libraries(vita_hle PRIVATE mfplat mfuuid wmcodecdspuuid ole32)
+    set_property(TARGET vita_hle PROPERTY VITAHLE_HAS_WMF TRUE)
     set_source_files_properties(src/sce_videodecuser.cpp PROPERTIES
-        COMPILE_DEFINITIONS VITAHLE_HAS_FFMPEG=1)
+        COMPILE_DEFINITIONS VITAHLE_HAS_WMF=1)
+else()
+    get_filename_component(VITARECOMP_COMPILER_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_path(VITARECOMP_AVCODEC_INCLUDE_DIR libavcodec/avcodec.h
+        HINTS "${VITARECOMP_COMPILER_BIN}/../include")
+    find_library(VITARECOMP_AVCODEC_LIBRARY avcodec HINTS "${VITARECOMP_COMPILER_BIN}/../lib")
+    find_library(VITARECOMP_AVUTIL_LIBRARY avutil HINTS "${VITARECOMP_COMPILER_BIN}/../lib")
+    find_library(VITARECOMP_SWSCALE_LIBRARY swscale HINTS "${VITARECOMP_COMPILER_BIN}/../lib")
+    if(VITARECOMP_AVCODEC_INCLUDE_DIR AND VITARECOMP_AVCODEC_LIBRARY
+       AND VITARECOMP_AVUTIL_LIBRARY AND VITARECOMP_SWSCALE_LIBRARY)
+        target_include_directories(vita_hle SYSTEM PRIVATE ${VITARECOMP_AVCODEC_INCLUDE_DIR})
+        target_link_libraries(vita_hle PRIVATE ${VITARECOMP_AVCODEC_LIBRARY}
+            ${VITARECOMP_AVUTIL_LIBRARY} ${VITARECOMP_SWSCALE_LIBRARY})
+        set_property(TARGET vita_hle PROPERTY VITAHLE_HAS_FFMPEG TRUE)
+        set_source_files_properties(src/sce_videodecuser.cpp PROPERTIES
+            COMPILE_DEFINITIONS VITAHLE_HAS_FFMPEG=1)
+    endif()
 endif()

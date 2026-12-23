@@ -1,20 +1,18 @@
 # Diabolik Port
 
-Diabolik Port is an experimental Windows project for running **Diabolik Lovers Limited V Edition** (PS Vita, PCSG00272). A C++20 host runs recompiled ARMv7 code, renders the game's graphics, and maps keyboard input to Vita controls.
+An experimental Windows x64 player for **Diabolik Lovers Limited V Edition** (PS Vita, PCSG00272). The player interprets ARM and Thumb instructions from your own compatible game installation at runtime.
 
-**[0.1.0 developer preview](RELEASE.md)** · **[Build the host](BUILDING.md)** · **[Player guide](PLAYING.md)**
+**[Player guide](PLAYING.md)** · **[Release notes](RELEASE.md)** · **[Build from source](BUILDING.md)**
 
-**This is a source release for developers.** Build the host, analysis tools and tests without a game installation. To play Limited V, the launcher also needs a local game installation and corrected guest code from a separately prepared build. The repository excludes game content, generated guest code, saves and binaries.
+## Play on Windows
 
-## Getting started
+Extract the entire Windows player ZIP. Start `Diabolik Port.exe` and select your matching decrypted `eboot.bin`. The player uses the game in place and remembers its location. No compiler, SDK or MSYS2 installation is needed with the binary package.
 
-1. Follow [Building the Windows host](BUILDING.md) in MSYS2 UCRT64.
-2. Run CTest to check the standalone runtime with synthetic fixtures.
-3. See the [porting pipeline](PORTING_PIPELINE.md) for target preparation and known limitations.
+The source ZIP is for developers. Neither package includes the game, a translation archive, saves or generated game code. More,Blood is a scaffold only.
 
-The [player guide](PLAYING.md) applies to prepared local installations. More,Blood currently has a target scaffold only.
+## Tested configurations
 
-## What works in the local build
+The interpreter has reached the illustrated title, started a new game and saved and restored an Ayato Dark 02 scene after a restart. The older local development build had broader coverage, summarized below.
 
 | Area | Verified progress |
 | --- | --- |
@@ -29,7 +27,7 @@ On supported Windows systems, the renderer keeps full-size frames on the GPU unt
 
 ## License
 
-The original host code, tools and documentation are available under the [MIT License](LICENSE). Third-party libraries, including SDL2 and FFmpeg, retain their own licenses. This project is independent of the game developers and publishers. The license grants no rights to the original game, its assets or third-party translations.
+The original host code, tools and documentation are available under the [MIT License](LICENSE). Third-party libraries (including SDL2, MinGW runtime libraries, and optional FFmpeg) retain their own licenses; Windows builds default to native Windows Media Foundation for H.264 decoding. This project is independent of the game developers and publishers. The license grants no rights to the original game, its assets or third-party translations.
 
 ## Reporting problems
 

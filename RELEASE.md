@@ -1,23 +1,20 @@
-# Diabolik Port 0.1.0 — Windows host developer preview
+# Diabolik Port 0.2.0 — Windows x64 release candidate
 
-This source release is for developers working on the Windows host and its tools. It includes the C++20 runtime, Vita service implementations, Direct3D 11 and software renderers, an analyzer, a recompiler and synthetic tests.
+The Windows player runs the supplied game executable through an ARM and Thumb interpreter. It needs no compiler, developer tools or precompiled game modules.
 
-**There is no playable game in this download.** The host builds without game data. Running Limited V requires a separate game installation, a matching set of locally generated guest units and game-specific corrections. The original game files alone are insufficient. This package excludes game assets, generated units, translation archives, save data and executables.
+## Install
 
-## Try the preview
+1. Download `Diabolik-Port-Host-WMF-Windows-x64.zip` and its matching `.sha256` file. The separate source archive is for developers.
+2. To verify the download in PowerShell, run `Get-FileHash .\Diabolik-Port-Host-WMF-Windows-x64.zip` and compare it with the checksum file.
+3. Extract the entire ZIP and open **Diabolik Port.exe**. Choose the matching decrypted Limited V Edition (PCSG00272) `eboot.bin`. Keep the four original CPK archives in the adjacent `data` directory.
+4. Press **C** to confirm and **V** to cancel. **F1** opens the controls. Hold Shift while starting to change the game folder.
 
-1. Download `Diabolik-Port-0.1.0-source.zip` and its `.sha256` file to the same directory.
-2. In MSYS2 UCRT64, run `sha256sum --check Diabolik-Port-0.1.0-source.zip.sha256` and check for `OK`.
-3. Extract the ZIP. Follow `BUILDING.md` in the extracted directory to build the tools and run CTest.
+The player remembers your selection and stores saves under `%LOCALAPPDATA%\Diabolik Port\PCSG00272\savedata0`. No game files, translations or saves are included. Only the tested executable revision is supported.
 
-## What has been tested
+## Testing and limits
 
-- A separately prepared Limited V installation reached Ayato’s Ending 01. Restarting restored an ending save. Completing the ending unlocked Special, which persisted after restarting. The Heaven Prologue, event gallery and ending movie opened.
-- The host supports direct video texture sampling, GPU-resident framebuffers, English name entry with the matching local integration, and chapter previews in the save dialog.
-- Automated tests cover rendering, audio mixing, controller input, save handling and memory access. Windows CI builds the standalone host from the packaged source.
+Hidden Windows tests on a clean `PATH` verified full unskipped boot to the illustrated title, direct/CPU/software WMF video paths, New Game (`Start`/`Load`/`Option`), English Name Entry, opening moon dialogue, and a full Save Slot 3 → fresh-process Reload Slot 3 roundtrip restoring Ayato Dark 02. The WMF ending movie, other routes, physical controller input, audible output and other PCs still need testing. Startup can take several minutes.
 
-## Limits
+## Source and notices
 
-Testing used hidden windows, simulated input and dummy audio. Other routes and endings, physical controllers, speaker output, movie synchronization and performance across GPUs remain incompletely tested. Some graphics and prompts are still in Japanese. More,Blood is a project scaffold.
-
-The original host code, tools and documentation are available under the MIT License. See `LICENSE` in the ZIP. This independent project includes no game content or rights to third-party material.
+The host source is MIT licensed. The default WMF Windows package uses native Windows Media Foundation for H.264 decoding and bundles only 4 MSYS2 runtime DLLs (`SDL2.dll`, `libstdc++-6.dll`, `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`) with no FFmpeg or codec DLLs. See `Notices/Runtime libraries.txt` and `Notices/Runtime sources.txt` in the ZIP, plus the matching host source archive. The game and any translations remain separate.

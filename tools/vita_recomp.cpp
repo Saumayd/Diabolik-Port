@@ -334,6 +334,27 @@ void emit_instruction(std::ostringstream &out, const vitarecomp::AnalyzedFunctio
             << read_reg(d, d.rm) << " & 0xFFFFu));\n";
         break;
 
+    case vitarecomp::ArmOpcodeKind::Ssat: {
+        out << pad << "{ const std::int32_t val = static_cast<std::int32_t>(" << emit_shifted_rm(d) << "); ";
+        if (d.imm >= 32u) {
+            out << "ctx.gpr[" << static_cast<unsigned>(d.rd) << "] = static_cast<std::uint32_t>(val); }\n";
+        } else {
+            const std::int32_t max_val = static_cast<std::int32_t>((1u << (d.imm - 1u)) - 1u);
+            const std::int32_t min_val = -max_val - 1;
+            out << "ctx.gpr[" << static_cast<unsigned>(d.rd) << "] = static_cast<std::uint32_t>(std::clamp(val, "
+                << min_val << ", " << max_val << ")); }\n";
+        }
+        break;
+    }
+
+    case vitarecomp::ArmOpcodeKind::Usat: {
+        const std::uint32_t max_val = (d.imm >= 32u) ? 0xFFFFFFFFu : ((1u << d.imm) - 1u);
+        out << pad << "{ const std::int32_t val = static_cast<std::int32_t>(" << emit_shifted_rm(d) << "); "
+            << "ctx.gpr[" << static_cast<unsigned>(d.rd) << "] = (val <= 0) ? 0u : std::min(static_cast<std::uint32_t>(val), "
+            << max_val << "u); }\n";
+        break;
+    }
+
     case vitarecomp::ArmOpcodeKind::Ubfx:
     case vitarecomp::ArmOpcodeKind::Sbfx: {
         const std::uint32_t width = d.imm;
@@ -535,7 +556,7 @@ void emit_instruction(std::ostringstream &out, const vitarecomp::AnalyzedFunctio
             }
             out << pad << "default: break;\n" << pad << "}\n";
         }
-        const std::string base = read_reg(d, d.rn);
+        const std::string base = (d.rn == 15u) ? (std::to_string(d.address + 4u) + "u") : read_reg(d, d.rn);
         if (d.kind == vitarecomp::ArmOpcodeKind::Tbb) {
             out << pad << "runtime.dispatch_call(((" << (d.address + 4u) << "u + static_cast<std::uint32_t>(mem.load8("
                 << base << " + ctx.gpr[" << static_cast<unsigned>(d.rm) << "])) * 2u) | 1u), ctx); return;\n";

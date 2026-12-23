@@ -3,3 +3,6 @@
 *.py text eol=lf
 *.py.in text eol=lf
 *.yml text eol=lf
+# Preserve formatting in upstream licenses.
+tools/runtime_notices/*.txt text eol=lf -whitespace
+tools/runtime_notices/mingw-w64-xvidcore-*.txt conflict-marker-size=32

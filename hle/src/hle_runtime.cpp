@@ -23,6 +23,7 @@ std::shared_ptr<GuestThreads> register_all_hle_modules(vitarecomp::Runtime &runt
     auto shared = config.title_id == "PCSG00272" ? std::make_shared<gxm::SharedGpu>() : nullptr;
     register_sce_gxm(runtime, config.title_id, shared);
     auto keyboard = std::make_shared<KeyboardInput>();
+    keyboard->headless = config.headless;
     register_sce_display(runtime, threads, keyboard, english != nullptr, shared);
     register_sce_ctrl_touch(runtime, keyboard);
     register_sce_audio_av(runtime, threads);

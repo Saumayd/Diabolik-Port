@@ -15,6 +15,7 @@
 
 namespace vitarecomp {
 
+class ArmInterpreter;
 class VitaElfImage;
 
 class Runtime {
@@ -37,7 +38,15 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> resolve_hle_variable(std::string_view library, std::uint32_t nid) const;
     std::size_t bind_hle_variables(const VitaElfImage &elf, std::uint32_t load_base = 0x81000000u);
     [[nodiscard]] bool has_function(std::uint32_t address) const noexcept;
+    [[nodiscard]] bool can_dispatch(std::uint32_t address) const noexcept;
     [[nodiscard]] std::size_t function_count() const noexcept { return functions_.size(); }
+
+    void set_fallback_interpreter(const ArmInterpreter *interpreter, std::uint64_t max_steps = 0u) noexcept {
+        fallback_interpreter_ = interpreter;
+        fallback_max_steps_ = max_steps;
+    }
+    [[nodiscard]] const ArmInterpreter *fallback_interpreter() const noexcept { return fallback_interpreter_; }
+    void dispatch_fallback(std::uint32_t target_encoded_pc, ArmContext &ctx);
 
     // VFS directory roots for game data and baked-in fan-translation overrides.
     void set_app_root(std::filesystem::path root) { app_root_ = std::move(root); }
@@ -99,6 +108,8 @@ private:
     std::unordered_map<std::string, HleFunction> hle_handlers_;
     std::unordered_map<std::string, std::uint32_t> hle_variables_;
     std::vector<HleFunction *> cached_import_slots_;
+    const ArmInterpreter *fallback_interpreter_{nullptr};
+    std::uint64_t fallback_max_steps_{0u};
 
     std::filesystem::path app_root_;
     std::filesystem::path patch_root_;

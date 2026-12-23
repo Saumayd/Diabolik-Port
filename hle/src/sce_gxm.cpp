@@ -1147,7 +1147,7 @@ void register_sce_gxm(vitarecomp::Runtime &runtime, const std::string &title_id,
     });
     // Publish completed GPU surfaces before dispatching the guest display callback.
     runtime.register_hle("SceGxm", 0xEC5C26B5u, [display_queue, pipeline](auto &rt, auto &ctx) {
-        if (!rt.has_function(display_queue->callback) ||
+        if (!rt.can_dispatch(display_queue->callback) ||
             (display_queue->data_size && !rt.memory().is_mapped(ctx.gpr[2], display_queue->data_size))) {
             ctx.gpr[0] = 0xFFFFFFFFu;
             return;
